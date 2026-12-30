@@ -1,0 +1,13 @@
+# Compiled binaries & debug symbols
+*.exe
+*.dll
+*.pdb
+*.tmp
+
+# Build / IDE folders
+bin/
+obj/
+.vs/
+.vscode/
+*.user
+*.suo
