@@ -41,6 +41,8 @@ Measured live on **Windows 11 Pro (Build 26300)**, Intel Core `i5-13420H` (12 lo
 | **dGPU Wakeups in D3** | `0` | `0` | **`0`** | Guaranteed by CfgMgr32 guard |
 
 > **Why we replaced `Direct2D` with Pure-Rust SDF + `DirectWrite`:** Profiling v2.0's loaded DLLs revealed that even `D2D1_RENDER_TARGET_TYPE_SOFTWARE` silently loads `D3D10Warp.dll`, `d3d11.dll`, and `dxgi.dll`, spawning a multi-threaded WARP rasterizer pool (~6 extra threads and +4.4 MB private RAM). Drawing our 5 simple geometric primitives directly into the premultiplied `CreateDIBSection` via sub-pixel SDF and invoking `IDWriteGlyphRunAnalysis::CreateAlphaTexture` eliminated WARP and D3D11 completely while keeping crisp Windows 11 `Segoe UI Variable` text.
+>
+> 📖 **Full Engineering Study & Before/After Benchmarks:** Read [docs/ARCHITECTURE_MIGRATION.md](docs/ARCHITECTURE_MIGRATION.md) for the complete rationale behind migrating from `v1.0.0` (C# / .NET Framework 4.x) to `v2.0.x` (Rust + DirectWrite + SDF), language/framework trade-offs, and post-reboot verification data.
 
 ---
 
