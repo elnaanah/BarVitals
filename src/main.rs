@@ -922,6 +922,7 @@ unsafe extern "system" fn host_wnd_proc(
                     app.paused_for_session = true;
                     app.tooltip.hide();
                     app.cancel_timer();
+                    app.gpu.reset();
                 } else if reason == WTS_SESSION_UNLOCK || reason == WTS_CONSOLE_CONNECT {
                     app.paused_for_session = false;
                     app.telemetry.reset_net_baseline();
@@ -936,6 +937,7 @@ unsafe extern "system" fn host_wnd_proc(
                     app.paused_for_session = true;
                     app.tooltip.hide();
                     app.cancel_timer();
+                    app.gpu.reset();
                 } else if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
                     app.paused_for_session = false;
                     app.telemetry.net_dirty = true;

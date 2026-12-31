@@ -21,9 +21,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build release binary
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
         run: cargo build --release --locked
 
-      - name: Verify embedded icon, version info, and compute SHA256
+      - name: Verify embedded icon, version info, static CRT, and compute SHA256
         shell: pwsh
         run: |
           $exe = "target\release\BarVitals.exe"
@@ -32,6 +34,12 @@ jobs:
             throw "Missing embedded PE VersionInfo in $exe"
           }
           $vi | Format-List ProductName, ProductVersion, FileVersion, FileDescription, CompanyName, LegalCopyright
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+          if ($ascii -match "VCRUNTIME140") {
+            throw "Unexpected dynamic VCRUNTIME140.dll dependency in $exe"
+          }
+          Write-Host "Static CRT verified: zero VCRUNTIME140.dll dependency."
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
           "$hash  BarVitals.exe" | Set-Content -Path "target\release\BarVitals.exe.sha256" -Encoding Ascii
           Get-Item $exe | Select-Object Name, @{N='Size_KB';E={[math]::Round($_.Length/1KB,1)}}

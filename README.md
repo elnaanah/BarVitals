@@ -1,6 +1,6 @@
 # BarVitals
 
-> Ultra-lightweight, zero-flicker, **native Rust** system monitor built for the Windows 11 taskbar (centered, left-aligned, and multi-monitor).
+> Ultra-lightweight, zero-flicker, **native Rust** system monitor built for the Windows 10 & 11 taskbar (centered, left-aligned, classic Win10, and multi-monitor).
 
 ![BarVitals running natively on the Windows 11 taskbar](assets/preview.png)
 
@@ -15,7 +15,7 @@
 - **Live System Telemetry at ~0% Idle CPU:**
   - **CPU & RAM** — Circular progress rings (`GetSystemTimes` + `GlobalMemoryStatusEx`) with automatic amber/red usage warning thresholds.
   - **CPU & GPU Temperatures** — Native `pdh.dll` ACPI Thermal Zone + official WDDM `D3DKMTQueryAdapterInfo` (`KMTQAITYPE_ADAPTERPERFDATA`) — **zero UAC, zero WMI, zero third-party drivers**.
-  - **Discrete GPU Usage Tile (toggleable)** — A dedicated `GPU` ring tile shows the 3D engine usage of your discrete NVIDIA / Radeon RX / Arc GPU (same figure as Task Manager) plus live `VRAM` and temperature on hover. Powered by WDDM `D3DKMTQueryStatistics` (queries only the DXGK 3D engine node(s), ~0.3 ms/sample — no PDH wildcard scans, no extra threads, no extra DLLs). Show/hide it from the right-click menu (`Show Discrete GPU Usage`); the option appears only when a discrete GPU exists, and polling stops completely when hidden or in Compact Mode.
+  - **Discrete GPU Usage Tile (toggleable)** — A dedicated `GPU` ring tile shows real hardware usage of your discrete NVIDIA / Radeon RX / Arc GPU plus live `VRAM` and temperature on hover. On **NVIDIA** GPUs it lazily loads `System32\nvml.dll` (only while the GPU is awake in `D0`) so **3D games, Blender Cycles OptiX/CUDA, and AI/Compute** workloads all read accurately even under Windows 11 HAGS; on **AMD / Intel** (and fallback) it uses WDDM `D3DKMTQueryStatistics` over `3D` + `Compute` engine nodes. Show/hide it from the right-click menu (`Show Discrete GPU Usage`); the option appears only when a discrete GPU exists, and polling/NVML shuts down completely when sleeping (`D3`), hidden, or in Compact Mode.
   - **Zero dGPU Wake Guarantee** — Checks PCI power state via `cfgmgr32.dll` (`DEVPKEY_Device_PowerData`) before every GPU poll; skips `D3DKMT` whenever the discrete GPU is in `D3` sleep (displays `—`).
   - **Physical-Only Network Throughput** — Zero-allocation `iphlpapi.dll` (`GetIfTable2` + `GetIfEntry2`) filtering out VPN tunnels (`ProtonVPN`, `WireGuard`, `Tailscale`, `OpenVPN`) and virtual adapters (`WSL vEthernet`, `Hyper-V`, `Loopback`) so speeds reflect true physical Wi-Fi / Ethernet traffic.
   - **System Drive Ring** — Automatically detects the Windows system drive (`C:`, etc.) and displays free capacity & usage ring.
@@ -100,7 +100,7 @@ flowchart TB
 | `src/render.rs` | Taskbar tile renderer (`CPU`, `RAM`, `GPU`, `TEMP`, `NET`, `SSD`), zero-allocation scratch formatting, and FNV-1a dirty-frame skipping |
 | `src/tooltip.rs` | Custom rounded Fluent layered popup window (`RAM`, `GPU`, `Top`, `Disks`, `Session`) in English LTR |
 | `src/telemetry.rs` | Native CPU, RAM, physical-only network (`GetIfTable2`/`GetIfEntry2` + `NotifyIpInterfaceChange`), fixed drives, and `NtQuerySystemInformation` Top-3 RAM apps |
-| `src/gpu.rs` | Discrete-GPU 3D-engine utilisation + dedicated VRAM via `D3DKMTQueryStatistics`, single reusable query buffer, QPC delta timing, D0-gated |
+| `src/gpu.rs` | Discrete-GPU utilisation + dedicated VRAM via D0-gated hybrid backend (`System32\nvml.dll` on NVIDIA for 3D + CUDA + OptiX + AI, WDDM `D3DKMTQueryStatistics` 3D/Compute on AMD/Intel & fallback) |
 | `src/thermal.rs` | Persistent `pdh.dll` CPU thermal zone + `cfgmgr32.dll` `D0/D3` power guard + dynamic `gdi32.dll` WDDM `D3DKMT` GPU temperature |
 | `src/taskbar.rs` | Multi-monitor taskbar enumeration (`Shell_TrayWnd` + `Shell_SecondaryTrayWnd`), centered & left-aligned taskbar zone resolution, per-monitor fullscreen detection, dynamic 6-tile priority layout, and native localized context menu |
 | `src/config.rs` | Per-user Registry preferences (`HKCU\Software\BarVitals`), AutoStart (`Run` key), theme watcher (`RegNotifyChangeKeyValue`), taskbar alignment & system drive detection |
@@ -117,7 +117,7 @@ flowchart TB
 | **Top Memory Apps** | `NtQuerySystemInformation(SystemProcessInformation)` | `ntdll.dll` | Single-syscall process enumeration with reusable byte buffer (on hover only) |
 | **CPU Temperature** | `PdhOpenQueryW`, `PdhExpandWildCardPathW`, `PdhCollectQueryData` | `pdh.dll` | Persistent ACPI Thermal Zone sensor (zero admin, zero drivers) |
 | **GPU Power Guard** | `CM_Get_Device_ID_ListW`, `CM_Get_DevNode_PropertyW` | `cfgmgr32.dll` | Pure kernel read of `DEVPKEY_Device_PowerData` (`D0` vs `D3`) |
-| **GPU Usage & VRAM** | `D3DKMTQueryStatistics` (`ADAPTER`, `NODE`, `SEGMENT`) | `gdi32.dll` | Scheduler `RunningTime` deltas per engine node; dedicated (non-aperture) segment residency for VRAM |
+| **GPU Usage & VRAM** | `nvmlDeviceGetUtilizationRates` (NVIDIA D0-only) / `D3DKMTQueryStatistics` (`ADAPTER`, `NODE`, `SEGMENT`) | `nvml.dll` *(lazy)*, `gdi32.dll` | True hardware GPU utilisation (3D + CUDA + OptiX + Compute); dedicated (non-aperture) segment residency for VRAM |
 | **GPU Temperature** | `D3DKMTEnumAdapters2`, `D3DKMTOpenAdapterFromLuid`, `D3DKMTQueryAdapterInfo` | `gdi32.dll` | Official WDDM `KMTQAITYPE_ADAPTERPERFDATA (62)` (~24 µs/read) |
 | **Network Traffic** | `GetIfTable2`, `GetIfEntry2`, `NotifyIpInterfaceChange` | `iphlpapi.dll` | Physical-only interface counters + event-driven NIC refresh |
 | **Efficiency Mode** | `SetProcessInformation(ProcessPowerThrottling)`, `SetPriorityClass` | `kernel32.dll` | Windows 11 EcoQoS scheduling on E-cores |

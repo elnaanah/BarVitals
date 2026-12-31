@@ -307,6 +307,7 @@ struct TrayLayoutProbe {
     start_hwnd: HWND,
     rebar: Option<RECT>,
     notify: Option<RECT>,
+    has_win11_xaml: bool,
 }
 
 fn rect_valid_inside(r: &RECT, bar: &RECT) -> bool {
@@ -324,6 +325,10 @@ unsafe extern "system" fn enum_tray_children(h: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
     let name = String::from_utf16_lossy(&cls[..len]);
+    if name == "Windows.UI.Composition.DesktopWindowContentBridge" {
+        st.has_win11_xaml = true;
+        return BOOL(1);
+    }
     let mut r = RECT::default();
     if GetWindowRect(h, &mut r).is_err() || !rect_valid_inside(&r, &st.bar) {
         return BOOL(1);
@@ -378,6 +383,7 @@ pub fn resolve_placement(
         start_hwnd: HWND::default(),
         rebar: None,
         notify: None,
+        has_win11_xaml: false,
     };
 
     unsafe {
@@ -422,6 +428,33 @@ pub fn resolve_placement(
     // Detect system tray / clock position (supports both LTR right-side tray and RTL left-side tray)
     let notify_on_left = probe.notify.map(|n| n.right <= bar_mid).unwrap_or(false);
     let notify_on_right = probe.notify.map(|n| n.left >= bar_mid).unwrap_or(false);
+
+    // Classic Windows 10 taskbar fallback: ReBarWindow32 stretches all the way to TrayNotifyWnd
+    // even when empty, so place the bar cleanly adjacent to the system tray / clock.
+    if !probe.has_win11_xaml {
+        let min_apps_reserve = (bar_w / 3).max((320.0 * scale).round() as i32);
+        if notify_on_left {
+            let anchor = probe.notify.unwrap().right + pad;
+            let max_end = (bar.right - min_apps_reserve).max(anchor);
+            let room = (((max_end - anchor) as f32) / scale).floor() as i32;
+            return ResolvedPlacement::LeftAligned {
+                anchor_x: anchor,
+                room_dip: room.max(0),
+            };
+        } else {
+            let anchor = if notify_on_right {
+                probe.notify.unwrap().left - pad
+            } else {
+                bar.right - pad
+            };
+            let min_start = (bar.left + min_apps_reserve).min(anchor);
+            let room = (((anchor - min_start) as f32) / scale).floor() as i32;
+            return ResolvedPlacement::RightAligned {
+                anchor_x: anchor,
+                room_dip: room.max(0),
+            };
+        }
+    }
 
     // 1. Left Zone
     let left_start = if notify_on_left {
