@@ -19,13 +19,15 @@ if ($Sha256 -notmatch '^[0-9A-F]{64}$') {
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $url = "https://github.com/elnaanah/BarVitals/releases/download/v$Version/BarVitals.exe"
 
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
 # 1. Update Scoop manifest (lowercase hash is Scoop convention)
 $scoopPath = Join-Path $repoRoot "bucket\barvitals.json"
 $scoopJson = Get-Content $scoopPath -Raw
 $scoopJson = [regex]::Replace($scoopJson, '"version"\s*:\s*"[^"]+"', "`"version`": `"$Version`"")
 $scoopJson = [regex]::Replace($scoopJson, '"url"\s*:\s*"https://github\.com/elnaanah/BarVitals/releases/download/v[^/]+/BarVitals\.exe"', "`"url`": `"$url`"")
 $scoopJson = [regex]::Replace($scoopJson, '"hash"\s*:\s*"[0-9a-fA-F]{64}"', "`"hash`": `"$($Sha256.ToLowerInvariant())`"")
-Set-Content -Path $scoopPath -Value $scoopJson -Encoding UTF8 -NoNewline
+[System.IO.File]::WriteAllText($scoopPath, $scoopJson, $utf8NoBom)
 
 # 2. Update WinGet manifests (uppercase hash is WinGet convention)
 $wingetDir = Join-Path $repoRoot "packaging\winget\manifests\e\elnaanah\BarVitals\$Version"
@@ -44,7 +46,7 @@ foreach ($file in Get-ChildItem $wingetDir -Filter "*.yaml") {
     $text = [regex]::Replace($text, '(?m)^(\s*InstallerUrl:\s*).+$', "`${1}$url")
     $text = [regex]::Replace($text, '(?m)^(\s*InstallerSha256:\s*).+$', "`${1}$Sha256")
     $text = [regex]::Replace($text, '(?m)^ReleaseNotesUrl:\s*.+$', "ReleaseNotesUrl: https://github.com/elnaanah/BarVitals/releases/tag/v$Version")
-    Set-Content -Path $file.FullName -Value $text -Encoding UTF8 -NoNewline
+    [System.IO.File]::WriteAllText($file.FullName, $text, $utf8NoBom)
 }
 
 Write-Host "Updated Scoop and WinGet manifests for v$Version (SHA256: $Sha256)" -ForegroundColor Green

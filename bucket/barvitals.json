@@ -1,4 +1,4 @@
-﻿{
+{
     "version": "2.1.0",
     "description": "Ultra-lightweight native Windows 11 taskbar system monitor built in Rust + DirectWrite + Pure-Rust SDF",
     "homepage": "https://github.com/elnaanah/BarVitals",
