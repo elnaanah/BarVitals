@@ -1,16 +1,17 @@
 //! Discrete-GPU utilisation + dedicated VRAM via a D0-gated hybrid backend:
 //!
-//! * **NVIDIA (primary):** `nvml.dll` (`nvmlDeviceGetUtilizationRates`), loaded lazily from
-//!   `System32` only when an NVIDIA dGPU is present and awake in `D0`. Reads the true hardware
-//!   GPU utilisation (covering **3D + CUDA + OptiX + AI/Compute** even under Windows 11 HAGS,
-//!   where WDDM `D3DKMT` node counters report 0% for CUDA/OptiX workloads).
+//! * **NVIDIA (primary):** `System32\nvapi64.dll` (`NvAPI_GPU_GetDynamicPstatesInfoEx`), loaded
+//!   lazily only when an NVIDIA dGPU is present and awake in `D0`. Reads the true hardware GPU
+//!   utilisation (covering **3D + CUDA + OptiX + AI/Compute** even under Windows 11 HAGS, where
+//!   WDDM `D3DKMT` node counters report 0% for CUDA/OptiX workloads) with ~8× smaller RAM
+//!   footprint than `nvml.dll` (~2.7 MB vs ~24 MB).
 //! * **AMD / Intel (and NVIDIA fallback):** WDDM `D3DKMTQueryStatistics` polling only `3D` and
 //!   `Compute`/`CUDA` engine node(s), plus `D3DKMT` dedicated VRAM segments queried only while
 //!   the hover tooltip is open.
 //!
 //! **Zero D3 wake-ups:** Every sample is strictly gated on the caller's `cfgmgr32` `D0` power-state
-//! check (`awake`). When the dGPU enters `D3` sleep (or monitoring is paused/hidden), NVML is
-//! shut down via `nvmlShutdown` so no driver handles remain open.
+//! check (`awake`). When the dGPU enters `D3` sleep (or monitoring is paused/hidden), NVAPI is
+//! unloaded via `NvAPI_Unload` so no driver handles remain open.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -34,117 +35,141 @@ use crate::config::to_wide;
 
 const MAX_NODES: usize = 8;
 const MAX_SEGMENTS: usize = 8;
-const NVML_SUCCESS: u32 = 0;
+
+const NVAPI_OK: i32 = 0;
+const NVAPI_ID_INITIALIZE: u32 = 0x0150_E828;
+const NVAPI_ID_UNLOAD: u32 = 0xD22B_DD7E;
+const NVAPI_ID_ENUM_PHYSICAL_GPUS: u32 = 0xE5AC_921F;
+const NVAPI_ID_GPU_GET_FULL_NAME: u32 = 0xCEEE_8E9F;
+const NVAPI_ID_GPU_GET_DYNAMIC_PSTATES_INFO_EX: u32 = 0x60DE_D2ED;
 
 #[repr(C)]
-#[derive(Default)]
-struct NvmlUtilization {
-    gpu: u32,
-    memory: u32,
+#[derive(Clone, Copy, Default)]
+struct NvPstateUtil {
+    is_present: u32,
+    percentage: u32,
 }
 
-type FnNvmlInit = unsafe extern "C" fn() -> u32;
-type FnNvmlShutdown = unsafe extern "C" fn() -> u32;
-type FnNvmlDeviceGetCount = unsafe extern "C" fn(*mut u32) -> u32;
-type FnNvmlDeviceGetHandleByIndex = unsafe extern "C" fn(u32, *mut *mut c_void) -> u32;
-type FnNvmlDeviceGetName = unsafe extern "C" fn(*mut c_void, *mut u8, u32) -> u32;
-type FnNvmlDeviceGetUtilizationRates =
-    unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> u32;
+#[repr(C)]
+struct NvGpuDynamicPstatesInfoEx {
+    version: u32,
+    flags: u32,
+    utilization: [NvPstateUtil; 8],
+}
 
-struct NvmlSession {
+impl Default for NvGpuDynamicPstatesInfoEx {
+    fn default() -> Self {
+        Self {
+            version: (1u32 << 16) | (std::mem::size_of::<Self>() as u32),
+            flags: 0,
+            utilization: [NvPstateUtil::default(); 8],
+        }
+    }
+}
+
+type FnNvApiQueryInterface = unsafe extern "C" fn(u32) -> *const c_void;
+type FnNvApiInit = unsafe extern "C" fn() -> i32;
+type FnNvApiUnload = unsafe extern "C" fn() -> i32;
+type FnNvApiEnumPhysicalGpus = unsafe extern "C" fn(*mut [*mut c_void; 64], *mut u32) -> i32;
+type FnNvApiGpuGetFullName = unsafe extern "C" fn(*mut c_void, *mut u8) -> i32;
+type FnNvApiGpuGetPstates =
+    unsafe extern "C" fn(*mut c_void, *mut NvGpuDynamicPstatesInfoEx) -> i32;
+
+struct NvApiSession {
     module: HMODULE,
-    init: FnNvmlInit,
-    shutdown: FnNvmlShutdown,
-    get_count: FnNvmlDeviceGetCount,
-    get_handle: FnNvmlDeviceGetHandleByIndex,
-    get_name: Option<FnNvmlDeviceGetName>,
-    get_util: FnNvmlDeviceGetUtilizationRates,
+    init: FnNvApiInit,
+    unload: FnNvApiUnload,
+    enum_gpus: FnNvApiEnumPhysicalGpus,
+    get_name: Option<FnNvApiGpuGetFullName>,
+    get_pstates: FnNvApiGpuGetPstates,
     initialized: bool,
-    device: *mut c_void,
+    gpu_handle: *mut c_void,
 }
 
-impl NvmlSession {
+impl NvApiSession {
     fn load() -> Option<Self> {
-        let dll_w = to_wide("nvml.dll");
+        let dll_w = to_wide("nvapi64.dll");
         unsafe {
-            let module =
-                LoadLibraryExW(PCWSTR(dll_w.as_ptr()), HANDLE::default(), LOAD_LIBRARY_SEARCH_SYSTEM32)
-                    .ok()?;
-            let p_init = GetProcAddress(module, PCSTR(b"nvmlInit_v2\0".as_ptr()))
-                .or_else(|| GetProcAddress(module, PCSTR(b"nvmlInit\0".as_ptr())));
-            let p_shutdown = GetProcAddress(module, PCSTR(b"nvmlShutdown\0".as_ptr()));
-            let p_count = GetProcAddress(module, PCSTR(b"nvmlDeviceGetCount_v2\0".as_ptr()))
-                .or_else(|| GetProcAddress(module, PCSTR(b"nvmlDeviceGetCount\0".as_ptr())));
-            let p_handle =
-                GetProcAddress(module, PCSTR(b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr()))
-                    .or_else(|| {
-                        GetProcAddress(module, PCSTR(b"nvmlDeviceGetHandleByIndex\0".as_ptr()))
-                    });
-            let p_name = GetProcAddress(module, PCSTR(b"nvmlDeviceGetName\0".as_ptr()));
-            let p_util =
-                GetProcAddress(module, PCSTR(b"nvmlDeviceGetUtilizationRates\0".as_ptr()));
+            let module = LoadLibraryExW(
+                PCWSTR(dll_w.as_ptr()),
+                HANDLE::default(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+            .ok()?;
 
-            let (Some(p_init), Some(p_shutdown), Some(p_count), Some(p_handle), Some(p_util)) =
-                (p_init, p_shutdown, p_count, p_handle, p_util)
-            else {
+            let p_qi = match GetProcAddress(module, PCSTR(b"nvapi_QueryInterface\0".as_ptr())) {
+                Some(p) => p,
+                None => {
+                    let _ = FreeLibrary(module);
+                    return None;
+                }
+            };
+            let qi: FnNvApiQueryInterface = std::mem::transmute(p_qi);
+
+            let p_init = qi(NVAPI_ID_INITIALIZE);
+            let p_unload = qi(NVAPI_ID_UNLOAD);
+            let p_enum = qi(NVAPI_ID_ENUM_PHYSICAL_GPUS);
+            let p_name = qi(NVAPI_ID_GPU_GET_FULL_NAME);
+            let p_pstates = qi(NVAPI_ID_GPU_GET_DYNAMIC_PSTATES_INFO_EX);
+
+            if p_init.is_null() || p_unload.is_null() || p_enum.is_null() || p_pstates.is_null() {
                 let _ = FreeLibrary(module);
                 return None;
-            };
+            }
 
             Some(Self {
                 module,
                 init: std::mem::transmute(p_init),
-                shutdown: std::mem::transmute(p_shutdown),
-                get_count: std::mem::transmute(p_count),
-                get_handle: std::mem::transmute(p_handle),
-                get_name: p_name.map(|p| std::mem::transmute(p)),
-                get_util: std::mem::transmute(p_util),
+                unload: std::mem::transmute(p_unload),
+                enum_gpus: std::mem::transmute(p_enum),
+                get_name: if p_name.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute(p_name))
+                },
+                get_pstates: std::mem::transmute(p_pstates),
                 initialized: false,
-                device: ptr::null_mut(),
+                gpu_handle: ptr::null_mut(),
             })
         }
     }
 
     fn ensure_session(&mut self, expected_name: &str) -> bool {
-        if self.initialized && !self.device.is_null() {
+        if self.initialized && !self.gpu_handle.is_null() {
             return true;
         }
         unsafe {
-            if (self.init)() != NVML_SUCCESS {
+            if (self.init)() != NVAPI_OK {
                 return false;
             }
+            let mut handles = [ptr::null_mut::<c_void>(); 64];
             let mut count: u32 = 0;
-            if (self.get_count)(&mut count) != NVML_SUCCESS || count == 0 {
-                let _ = (self.shutdown)();
+            if (self.enum_gpus)(&mut handles, &mut count) != NVAPI_OK || count == 0 {
+                let _ = (self.unload)();
                 return false;
             }
 
-            let mut chosen: *mut c_void = ptr::null_mut();
+            let limit = (count as usize).min(handles.len());
+            let mut chosen = handles[0];
             let expected_upper = expected_name.to_ascii_uppercase();
-            let limit = count.min(8);
 
-            for idx in 0..limit {
-                let mut dev: *mut c_void = ptr::null_mut();
-                if (self.get_handle)(idx, &mut dev) != NVML_SUCCESS || dev.is_null() {
-                    continue;
-                }
-                if chosen.is_null() {
-                    chosen = dev;
-                }
-                if count == 1 || expected_upper.is_empty() {
-                    break;
-                }
+            if limit > 1 && !expected_upper.is_empty() {
                 if let Some(get_name) = self.get_name {
-                    let mut buf = [0u8; 96];
-                    if get_name(dev, buf.as_mut_ptr(), buf.len() as u32) == NVML_SUCCESS {
-                        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-                        if let Ok(s) = std::str::from_utf8(&buf[..nul]) {
-                            let su = s.trim().to_ascii_uppercase();
-                            if !su.is_empty()
-                                && (expected_upper.contains(&su) || su.contains(&expected_upper))
-                            {
-                                chosen = dev;
-                                break;
+                    for &h in &handles[..limit] {
+                        if h.is_null() {
+                            continue;
+                        }
+                        let mut buf = [0u8; 64];
+                        if get_name(h, buf.as_mut_ptr()) == NVAPI_OK {
+                            let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                            if let Ok(s) = std::str::from_utf8(&buf[..nul]) {
+                                let su = s.trim().to_ascii_uppercase();
+                                if !su.is_empty()
+                                    && (expected_upper.contains(&su) || su.contains(&expected_upper))
+                                {
+                                    chosen = h;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -152,10 +177,10 @@ impl NvmlSession {
             }
 
             if chosen.is_null() {
-                let _ = (self.shutdown)();
+                let _ = (self.unload)();
                 return false;
             }
-            self.device = chosen;
+            self.gpu_handle = chosen;
             self.initialized = true;
             true
         }
@@ -165,10 +190,11 @@ impl NvmlSession {
         if !self.ensure_session(expected_name) {
             return None;
         }
-        let mut util = NvmlUtilization::default();
-        let rc = unsafe { (self.get_util)(self.device, &mut util) };
-        if rc == NVML_SUCCESS && util.gpu <= 100 {
-            Some(util.gpu as f64)
+        let mut info = NvGpuDynamicPstatesInfoEx::default();
+        let rc = unsafe { (self.get_pstates)(self.gpu_handle, &mut info) };
+        if rc == NVAPI_OK && info.utilization[0].is_present != 0 && info.utilization[0].percentage <= 100
+        {
+            Some(info.utilization[0].percentage as f64)
         } else {
             self.shutdown_session();
             None
@@ -178,15 +204,15 @@ impl NvmlSession {
     fn shutdown_session(&mut self) {
         if self.initialized {
             unsafe {
-                let _ = (self.shutdown)();
+                let _ = (self.unload)();
             }
             self.initialized = false;
-            self.device = ptr::null_mut();
+            self.gpu_handle = ptr::null_mut();
         }
     }
 }
 
-impl Drop for NvmlSession {
+impl Drop for NvApiSession {
     fn drop(&mut self) {
         self.shutdown_session();
         if !self.module.is_invalid() {
@@ -215,10 +241,10 @@ pub struct GpuMonitor {
     is_nvidia: bool,
     full_name: String,
 
-    nvml: Option<NvmlSession>,
-    nvml_unavailable: bool,
+    nvapi: Option<NvApiSession>,
+    nvapi_unavailable: bool,
 
-    /// Node ordinals of DXGK 3D and Compute/CUDA engine(s) (used on AMD/Intel or NVML fallback).
+    /// Node ordinals of DXGK 3D and Compute/CUDA engine(s) (used on AMD/Intel or NVAPI fallback).
     nodes: [u32; MAX_NODES],
     node_count: usize,
     dedicated_segments: [u32; MAX_SEGMENTS],
@@ -247,8 +273,8 @@ impl GpuMonitor {
             present: false,
             is_nvidia: false,
             full_name: String::new(),
-            nvml: None,
-            nvml_unavailable: false,
+            nvapi: None,
+            nvapi_unavailable: false,
             nodes: [0; MAX_NODES],
             node_count: 0,
             dedicated_segments: [0; MAX_SEGMENTS],
@@ -268,12 +294,12 @@ impl GpuMonitor {
     }
 
     /// Binds the monitor to a discrete adapter (or unbinds with `None`).
-    /// Never loads or initializes NVML here so a sleeping (D3) dGPU is never touched at startup.
+    /// Never loads or initializes NVAPI here so a sleeping (D3) dGPU is never touched at startup.
     pub fn set_adapter(&mut self, adapter: Option<(LUID, String)>) {
         self.reset();
         self.present = false;
         self.is_nvidia = false;
-        self.nvml_unavailable = false;
+        self.nvapi_unavailable = false;
         self.node_count = 0;
         self.dedicated_count = 0;
         self.state = GpuState::default();
@@ -363,12 +389,12 @@ impl GpuMonitor {
         }
     }
 
-    /// Forget the previous counters and release any active NVML session (call when sampling
+    /// Forget the previous counters and release any active NVAPI session (call when sampling
     /// is paused, hidden, locked, or suspended).
     pub fn reset(&mut self) {
         self.have_prev = false;
         self.state.valid = false;
-        if let Some(nv) = &mut self.nvml {
+        if let Some(nv) = &mut self.nvapi {
             nv.shutdown_session();
         }
     }
@@ -382,18 +408,18 @@ impl GpuMonitor {
         unsafe { D3DKMTQueryStatistics(&*self.q).0 >= 0 }
     }
 
-    fn try_sample_nvml(&mut self) -> Option<f64> {
-        if !self.is_nvidia || self.nvml_unavailable {
+    fn try_sample_nvapi(&mut self) -> Option<f64> {
+        if !self.is_nvidia || self.nvapi_unavailable {
             return None;
         }
-        let just_loaded = if self.nvml.is_none() {
-            match NvmlSession::load() {
+        let just_loaded = if self.nvapi.is_none() {
+            match NvApiSession::load() {
                 Some(session) => {
-                    self.nvml = Some(session);
+                    self.nvapi = Some(session);
                     true
                 }
                 None => {
-                    self.nvml_unavailable = true;
+                    self.nvapi_unavailable = true;
                     return None;
                 }
             }
@@ -401,7 +427,7 @@ impl GpuMonitor {
             false
         };
         let res = self
-            .nvml
+            .nvapi
             .as_mut()
             .and_then(|nv| nv.sample_gpu_pct(&self.full_name));
         if just_loaded {
@@ -413,13 +439,13 @@ impl GpuMonitor {
     }
 
     /// `awake` must come from the D0 power-state check; when false nothing is queried
-    /// and any open NVML session is shut down so D3 sleep is never impeded.
+    /// and any open NVAPI session is unloaded so D3 sleep is never impeded.
     pub fn sample(&mut self, awake: bool, want_vram: bool) {
         if !self.present {
             return;
         }
         if !awake {
-            if let Some(nv) = &mut self.nvml {
+            if let Some(nv) = &mut self.nvapi {
                 nv.shutdown_session();
             }
             self.state.sleeping = true;
@@ -430,8 +456,8 @@ impl GpuMonitor {
         }
         self.state.sleeping = false;
 
-        // Primary path for NVIDIA: hardware utilisation via NVML (covers 3D + CUDA + OptiX + AI).
-        if let Some(pct) = self.try_sample_nvml() {
+        // Primary path for NVIDIA: hardware utilisation via lightweight NVAPI (3D + CUDA + OptiX + AI).
+        if let Some(pct) = self.try_sample_nvapi() {
             self.state.pct = pct.clamp(0.0, 100.0);
             self.state.valid = true;
             self.have_prev = false;
