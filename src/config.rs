@@ -1,13 +1,15 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::sync::OnceLock;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegNotifyChangeKeyValue, RegOpenKeyExW,
-    RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, KEY_READ, KEY_SET_VALUE,
-    REG_DWORD, REG_NOTIFY_CHANGE_LAST_SET, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY,
+    KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_NOTIFY_CHANGE_LAST_SET, REG_OPTION_NON_VOLATILE,
+    REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::CreateEventW;
@@ -144,6 +146,51 @@ pub fn read_light_theme() -> bool {
 /// Returns true when the user configured the Windows 11 taskbar alignment to Left (`TaskbarAl == 0`).
 pub fn read_taskbar_left_aligned() -> bool {
     read_reg_dword(EXPLORER_ADV_SUBKEY, "TaskbarAl", 1) == 0
+}
+
+/// Returns true on Windows 11+ (OS build >= 22000), false on Windows 10 (build < 22000).
+/// Read once from HKLM and cached so taskbar placement never depends on transient child-window heuristics.
+pub fn is_windows_11() -> bool {
+    static IS_WIN11: OnceLock<bool> = OnceLock::new();
+    *IS_WIN11.get_or_init(|| {
+        let sub_w = to_wide("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+        let name_w = to_wide("CurrentBuildNumber");
+        let mut hkey = HKEY::default();
+        unsafe {
+            if RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(sub_w.as_ptr()),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+            .is_err()
+            {
+                return true;
+            }
+            let mut buf = [0u16; 32];
+            let mut data_len: u32 = (buf.len() * 2) as u32;
+            let mut reg_type = REG_VALUE_TYPE::default();
+            let res = RegQueryValueExW(
+                hkey,
+                PCWSTR(name_w.as_ptr()),
+                None,
+                Some(&mut reg_type),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut data_len),
+            );
+            let _ = RegCloseKey(hkey);
+            if res.is_ok() && reg_type == REG_SZ && data_len >= 2 {
+                let units = (data_len as usize / 2).min(buf.len());
+                let end = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
+                let s = String::from_utf16_lossy(&buf[..end]);
+                if let Ok(build) = s.trim().parse::<u32>() {
+                    return build >= 22000;
+                }
+            }
+            true
+        }
+    })
 }
 
 pub fn read_reg_dword(subkey: &str, name: &str, default_val: u32) -> u32 {

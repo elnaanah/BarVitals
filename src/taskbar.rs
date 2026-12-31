@@ -14,7 +14,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_RIGHTBUTTON, WM_NULL, WS_EX_LAYOUTRTL,
 };
 
-use crate::config::{read_taskbar_left_aligned, to_wide, AppConfig, BarPosition, MonitorMode};
+use crate::config::{
+    is_windows_11, read_taskbar_left_aligned, to_wide, AppConfig, BarPosition, MonitorMode,
+};
 use crate::render::{ActiveTile, TileKind};
 
 pub const CMD_TASKMGR: u32 = 1001;
@@ -307,7 +309,7 @@ struct TrayLayoutProbe {
     start_hwnd: HWND,
     rebar: Option<RECT>,
     notify: Option<RECT>,
-    has_win11_xaml: bool,
+    notify_hwnd: HWND,
 }
 
 fn rect_valid_inside(r: &RECT, bar: &RECT) -> bool {
@@ -325,10 +327,6 @@ unsafe extern "system" fn enum_tray_children(h: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
     let name = String::from_utf16_lossy(&cls[..len]);
-    if name == "Windows.UI.Composition.DesktopWindowContentBridge" {
-        st.has_win11_xaml = true;
-        return BOOL(1);
-    }
     let mut r = RECT::default();
     if GetWindowRect(h, &mut r).is_err() || !rect_valid_inside(&r, &st.bar) {
         return BOOL(1);
@@ -356,6 +354,7 @@ unsafe extern "system" fn enum_tray_children(h: HWND, lparam: LPARAM) -> BOOL {
             };
             if replace {
                 st.notify = Some(r);
+                st.notify_hwnd = h;
             }
         }
         _ => {}
@@ -370,6 +369,7 @@ pub fn resolve_placement(
     scale: f32,
     pos_pref: BarPosition,
     cached_start: &mut HWND,
+    cached_notify: &mut HWND,
 ) -> ResolvedPlacement {
     let bar = tb.rect;
     let bar_w = (bar.right - bar.left).max(1);
@@ -383,7 +383,7 @@ pub fn resolve_placement(
         start_hwnd: HWND::default(),
         rebar: None,
         notify: None,
-        has_win11_xaml: false,
+        notify_hwnd: HWND::default(),
     };
 
     unsafe {
@@ -400,6 +400,15 @@ pub fn resolve_placement(
         let mut r = RECT::default();
         if unsafe { GetWindowRect(*cached_start, &mut r).is_ok() } && rect_valid_inside(&r, &bar) {
             probe.start = Some(r);
+        }
+    }
+
+    if !probe.notify_hwnd.is_invalid() {
+        *cached_notify = probe.notify_hwnd;
+    } else if !cached_notify.is_invalid() && unsafe { IsWindow(*cached_notify).as_bool() } {
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(*cached_notify, &mut r).is_ok() } && rect_valid_inside(&r, &bar) {
+            probe.notify = Some(r);
         }
     }
 
@@ -429,9 +438,14 @@ pub fn resolve_placement(
     let notify_on_left = probe.notify.map(|n| n.right <= bar_mid).unwrap_or(false);
     let notify_on_right = probe.notify.map(|n| n.left >= bar_mid).unwrap_or(false);
 
-    // Classic Windows 10 taskbar fallback: ReBarWindow32 stretches all the way to TrayNotifyWnd
-    // even when empty, so place the bar cleanly adjacent to the system tray / clock.
-    if !probe.has_win11_xaml {
+    // Safe fallback margin for the primary system tray/clock so we NEVER overlap the clock even
+    // if TrayNotifyWnd is momentarily unavailable.
+    let safe_primary_tray_reserve = (280.0 * scale).round() as i32;
+
+    // Classic Windows 10 taskbar (OS build < 22000): ReBarWindow32 stretches all the way to
+    // TrayNotifyWnd even when empty, so place the bar cleanly adjacent to the system tray / clock.
+    // On Windows 11+ (build >= 22000), this branch NEVER runs.
+    if !is_windows_11() {
         let min_apps_reserve = (bar_w / 3).max((320.0 * scale).round() as i32);
         if notify_on_left {
             let anchor = probe.notify.unwrap().right + pad;
@@ -444,6 +458,8 @@ pub fn resolve_placement(
         } else {
             let anchor = if notify_on_right {
                 probe.notify.unwrap().left - pad
+            } else if tb.is_primary {
+                bar.right - safe_primary_tray_reserve
             } else {
                 bar.right - pad
             };
@@ -473,7 +489,7 @@ pub fn resolve_placement(
         // Windows 11 secondary taskbars draw a compact clock on the far right inside XAML
         bar.right - (96.0 * scale).round() as i32
     } else {
-        bar.right - pad
+        bar.right - safe_primary_tray_reserve
     };
     let right_room_dip = (((right_end - right_start) as f32) / scale).floor() as i32;
 

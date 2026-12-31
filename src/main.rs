@@ -40,7 +40,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetParent,
-    GetSystemMetrics, IsWindow, IsWindowVisible, LoadCursorW, LoadImageW,
+    GetSystemMetrics, GetWindowRect, IsWindow, IsWindowVisible, LoadCursorW, LoadImageW,
     MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SetWindowPos, ShowWindow, TranslateMessage, EVENT_SYSTEM_DESKTOPSWITCH,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, HICON,
@@ -89,6 +89,7 @@ thread_local! {
     static APP: RefCell<Option<Box<AppState>>> = const { RefCell::new(None) };
     static HOST_HWND: RefCell<HWND> = RefCell::new(HWND::default());
     static ALLOW_HIDE: Cell<bool> = const { Cell::new(false) };
+    static EXPECTED_RECT: Cell<(i32, i32, i32, i32)> = const { Cell::new((0, 0, 0, 0)) };
 }
 
 fn schedule_reconcile() {
@@ -122,6 +123,7 @@ struct AppState {
 
     bound_tray: HWND,
     cached_start: HWND,
+    cached_notify: HWND,
     cached_screen: RECT,
 
     tiles: [ActiveTile; 6],
@@ -332,6 +334,7 @@ impl AppState {
 
         if tray != self.bound_tray {
             self.cached_start = HWND::default();
+            self.cached_notify = HWND::default();
         }
 
         let dpi = unsafe { GetDpiForWindow(tray) };
@@ -340,15 +343,23 @@ impl AppState {
         let screen = tb.monitor_rect;
         self.cached_screen = screen;
 
+        let bar_w = bar.right - bar.left;
         let bar_h = bar.bottom - bar.top;
-        let collapsed = bar_h < (32.0 * self.scale) as i32
+        let collapsed = bar_w < (200.0 * self.scale) as i32
+            || bar_h < (32.0 * self.scale) as i32
             || bar.top >= screen.bottom - (24.0 * self.scale) as i32;
         if collapsed {
             self.hide_bar();
             return;
         }
 
-        let placement = resolve_placement(&tb, self.scale, self.cfg.position, &mut self.cached_start);
+        let placement = resolve_placement(
+            &tb,
+            self.scale,
+            self.cfg.position,
+            &mut self.cached_start,
+            &mut self.cached_notify,
+        );
         let room_dip = placement.room_dip();
         let has_temp_sensor = self.thermal.state.cpu_valid || self.thermal.state.gpu_found;
 
@@ -394,6 +405,8 @@ impl AppState {
             || old_w != self.px_w
             || old_h != self.px_h;
 
+        EXPECTED_RECT.with(|c| c.set((self.rel_left, self.rel_top, self.px_w, self.px_h)));
+
         if !self.ensure_bar_window(tray) {
             return;
         }
@@ -401,7 +414,22 @@ impl AppState {
         let os_visible = unsafe { IsWindowVisible(self.bar_hwnd).as_bool() };
         let actually_visible = self.visible && os_visible;
 
-        self.render_now(force || !actually_visible || geom_changed);
+        // Also detect if explorer.exe / DWM externally moved or resized our child window
+        let mut os_drifted = false;
+        if actually_visible {
+            let mut cur = RECT::default();
+            if unsafe { GetWindowRect(self.bar_hwnd, &mut cur).is_ok() } {
+                if (cur.left - self.px_left).abs() > 1
+                    || (cur.top - self.px_top).abs() > 1
+                    || ((cur.right - cur.left) - self.px_w).abs() > 1
+                    || ((cur.bottom - cur.top) - self.px_h).abs() > 1
+                {
+                    os_drifted = true;
+                }
+            }
+        }
+
+        self.render_now(force || !actually_visible || geom_changed || os_drifted);
 
         unsafe {
             if !actually_visible {
@@ -416,15 +444,15 @@ impl AppState {
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
                 self.visible = true;
-            } else if !self.menu_open && !is_first_child(self.bar_hwnd, tray) {
+            } else if os_drifted || geom_changed || (!self.menu_open && !is_first_child(self.bar_hwnd, tray)) {
                 let _ = SetWindowPos(
                     self.bar_hwnd,
                     HWND_TOP,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    self.rel_left,
+                    self.rel_top,
+                    self.px_w,
+                    self.px_h,
+                    SWP_NOACTIVATE,
                 );
             }
         }
@@ -636,12 +664,14 @@ impl AppState {
                 self.cfg.monitor_mode = MonitorMode::Primary;
                 write_app_dword("MonitorMode", MonitorMode::Primary as u32);
                 self.cached_start = HWND::default();
+                self.cached_notify = HWND::default();
                 self.place_and_render(true);
             }
             CMD_MON_FOLLOW => {
                 self.cfg.monitor_mode = MonitorMode::FollowActive;
                 write_app_dword("MonitorMode", MonitorMode::FollowActive as u32);
                 self.cached_start = HWND::default();
+                self.cached_notify = HWND::default();
                 self.place_and_render(true);
             }
             cmd if cmd >= CMD_MON_SPECIFIC_BASE => {
@@ -651,6 +681,7 @@ impl AppState {
                     write_app_dword("MonitorMode", MonitorMode::Specific as u32);
                     write_app_string("MonitorDevice", &dev);
                     self.cached_start = HWND::default();
+                    self.cached_notify = HWND::default();
                     self.place_and_render(true);
                 }
             }
@@ -735,13 +766,24 @@ unsafe extern "system" fn bar_wnd_proc(
         return LRESULT(MA_NOACTIVATE as isize);
     }
     if msg == WM_WINDOWPOSCHANGING {
-        // Keep our embedded child window pinned at HWND_TOP above DesktopWindowContentBridge
-        // and block any external SWP_HIDEWINDOW unless BarVitals itself requested hide_bar().
+        // Keep our embedded child window pinned at EXPECTED_RECT and HWND_TOP above
+        // DesktopWindowContentBridge, blocking any external move, resize, or hide.
         if !ALLOW_HIDE.with(|c| c.get()) {
             let wp = &mut *(lparam.0 as *mut WINDOWPOS);
             wp.flags.0 &= !SWP_HIDEWINDOW.0;
             if (wp.flags.0 & SWP_NOZORDER.0) == 0 {
                 wp.hwndInsertAfter = HWND_TOP;
+            }
+            let (ex, ey, ew, eh) = EXPECTED_RECT.with(|c| c.get());
+            if ew > 0 && eh > 0 {
+                if (wp.flags.0 & SWP_NOMOVE.0) == 0 {
+                    wp.x = ex;
+                    wp.y = ey;
+                }
+                if (wp.flags.0 & SWP_NOSIZE.0) == 0 {
+                    wp.cx = ew;
+                    wp.cy = eh;
+                }
             }
         }
         return LRESULT(0);
@@ -887,6 +929,7 @@ unsafe extern "system" fn host_wnd_proc(
         if app.wm_taskbar_created != 0 && msg == app.wm_taskbar_created {
             app.destroy_bar_window();
             app.cached_start = HWND::default();
+            app.cached_notify = HWND::default();
             app.cached_screen = RECT::default();
             app.place_and_render(true);
             return true;
@@ -900,11 +943,20 @@ unsafe extern "system" fn host_wnd_proc(
             WM_FOREGROUND_CHANGED => {
                 if !app.paused_for_session && app.snooze_until.is_none() && !app.menu_open {
                     app.place_and_render(false);
+                    // Re-check shortly in case XAML (Start Menu / Quick Settings) raises
+                    // DesktopWindowContentBridge slightly after the foreground switch.
+                    let period = if app.hovered_tile >= 0 {
+                        HOVER_INTERVAL_MS
+                    } else {
+                        IDLE_INTERVAL_MS
+                    };
+                    app.set_timer_interval(180, period);
                 }
                 true
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 app.cached_start = HWND::default();
+                app.cached_notify = HWND::default();
                 app.cached_screen = RECT::default();
                 app.rediscover_gpus();
                 app.place_and_render(true);
@@ -913,6 +965,7 @@ unsafe extern "system" fn host_wnd_proc(
             WM_SETTINGCHANGE => {
                 app.cfg.light_theme = config::read_light_theme();
                 app.cached_start = HWND::default();
+                app.cached_notify = HWND::default();
                 app.place_and_render(true);
                 true
             }
@@ -1144,6 +1197,7 @@ fn main() {
             tooltip,
             bound_tray: HWND::default(),
             cached_start: HWND::default(),
+            cached_notify: HWND::default(),
             cached_screen: RECT::default(),
             tiles: [ActiveTile::default(); 6],
             tile_count: 0,
