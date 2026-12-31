@@ -1,9 +1,14 @@
+use std::ffi::c_void;
 use std::fmt::Write as FmtWrite;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_DISALLOW_PEEK, DWMWA_EXCLUDED_FROM_PEEK,
+    DWMWA_TRANSITIONS_FORCEDISABLED,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, SetWindowPos, ShowWindow,
@@ -74,6 +79,27 @@ impl TooltipWindow {
                 hinst,
                 None,
             )?;
+
+            let on: u32 = 1;
+            let sz = std::mem::size_of::<u32>() as u32;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &on as *const u32 as *const c_void,
+                sz,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_DISALLOW_PEEK,
+                &on as *const u32 as *const c_void,
+                sz,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_EXCLUDED_FROM_PEEK,
+                &on as *const u32 as *const c_void,
+                sz,
+            );
 
             let fw = to_wide(ui_font);
             let loc = to_wide("en-US");

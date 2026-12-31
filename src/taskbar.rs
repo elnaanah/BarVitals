@@ -5,16 +5,17 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, ShellExecuteW, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+    SHQueryUserNotificationState, ShellExecuteW, QUNS_PRESENTATION_MODE,
     QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, EnumChildWindows, FindWindowExW, FindWindowW,
-    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic,
-    IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    TrackPopupMenuEx, GWLP_HWNDPARENT, GWL_STYLE, GW_HWNDPREV, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MONITORINFOF_PRIMARY, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LAYOUTRTL,
-    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
+    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenuEx, GWLP_HWNDPARENT, GWL_STYLE,
+    GW_HWNDPREV, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MONITORINFOF_PRIMARY, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LAYOUTRTL, TPM_LEFTALIGN,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
 };
 
 use crate::config::{read_taskbar_left_aligned, to_wide, AppConfig, BarPosition, MonitorMode};
@@ -173,11 +174,22 @@ fn is_shell_chrome_class(name: &str) -> bool {
             | "Shell_TrayWnd"
             | "Shell_SecondaryTrayWnd"
             | "Windows.UI.Core.CoreWindow"
+            | "Windows.UI.Input.InputSite.WindowClass"
+            | "Windows.UI.Composition.DesktopWindowContentBridge"
             | "NotifyIconOverflowWindow"
             | "XamlExplorerHostIslandWindow"
+            | "Xaml_WindowedPopupClass"
             | "MultitaskingViewFrame"
             | "Shell_InputSwitchTopLevelWindow"
+            | "Shell_LightDismissOverlay"
             | "ForegroundStaging"
+            | "ApplicationManager_DesktopShellWindow"
+            | "TaskSwitcherWnd"
+            | "TaskListThumbnailWnd"
+            | "EdgeUiInputTopWndClass"
+            | "NativeHWNDHost"
+            | "DesktopBackgroundClass"
+            | "Dwm"
             | "BarVitalsMainWnd"
             | "BarVitalsTipWnd"
     )
@@ -464,31 +476,16 @@ pub fn resolve_placement(
 pub fn is_true_fullscreen(tray: HWND, tray_monitor: HMONITOR, screen: &RECT) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
-        let fg_on_same_monitor = if !fg.is_invalid() && IsWindowVisible(fg).as_bool() {
-            MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == tray_monitor
-        } else {
-            true
-        };
-
-        // Only honor global QUNS D3D fullscreen when the foreground window is on this taskbar's monitor,
-        // so users running BarVitals on a secondary display keep live vitals while gaming on primary!
-        if fg_on_same_monitor {
-            if let Ok(state) = SHQueryUserNotificationState() {
-                if state == QUNS_BUSY
-                    || state == QUNS_RUNNING_D3D_FULL_SCREEN
-                    || state == QUNS_PRESENTATION_MODE
-                {
-                    return true;
-                }
-            }
-        }
-
         if fg.is_invalid()
             || fg == tray
-            || !fg_on_same_monitor
             || !IsWindowVisible(fg).as_bool()
             || IsIconic(fg).as_bool()
         {
+            return false;
+        }
+
+        let fg_on_same_monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == tray_monitor;
+        if !fg_on_same_monitor {
             return false;
         }
 
@@ -497,6 +494,24 @@ pub fn is_true_fullscreen(tray: HWND, tray_monitor: HMONITOR, screen: &RECT) -> 
         let name = String::from_utf16_lossy(&cls[..len]);
         if is_shell_chrome_class(&name) {
             return false;
+        }
+
+        // Never treat explorer.exe shell chrome / touchpad gesture overlays as fullscreen apps
+        // (allow CabinetWClass only so F11 File Explorer still behaves normally).
+        let mut tray_pid: u32 = 0;
+        let mut fg_pid: u32 = 0;
+        GetWindowThreadProcessId(tray, Some(&mut tray_pid));
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        if tray_pid != 0 && fg_pid == tray_pid && name != "CabinetWClass" {
+            return false;
+        }
+
+        // Only honor D3D fullscreen / presentation mode (NOT QUNS_BUSY, which fires transiently
+        // during Windows 11 touchpad gestures, Show Desktop, and Virtual Desktop switches).
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
+                return true;
+            }
         }
 
         let mut fg_rect = RECT::default();
@@ -508,6 +523,12 @@ pub fn is_true_fullscreen(tray: HWND, tray_monitor: HMONITOR, screen: &RECT) -> 
             && fg_rect.right >= screen.right
             && fg_rect.bottom >= screen.bottom;
         if !covers_all {
+            return false;
+        }
+
+        // If Shell_TrayWnd is still above fg in Z-order, the taskbar is NOT obscured by fg
+        // (e.g. borderless desktop/shell overlays or gesture windows).
+        if is_above_window(tray, fg) {
             return false;
         }
 
