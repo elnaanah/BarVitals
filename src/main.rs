@@ -18,10 +18,6 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
     POINT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_DISALLOW_PEEK, DWMWA_EXCLUDED_FROM_PEEK,
-    DWMWA_TRANSITIONS_FORCEDISABLED,
-};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
@@ -42,20 +38,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetSystemMetrics, IsWindowVisible, LoadCursorW, LoadImageW, MsgWaitForMultipleObjectsEx,
-    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SetWindowPos, ShowWindow, TranslateMessage, EVENT_SYSTEM_DESKTOPSWITCH,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetParent,
+    GetSystemMetrics, IsWindow, IsWindowVisible, LoadCursorW, LoadImageW,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetWindowPos, ShowWindow, TranslateMessage, EVENT_SYSTEM_DESKTOPSWITCH,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, HICON,
-    HWND_TOPMOST, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE,
+    HWND_TOP, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PM_REMOVE, QS_ALLINPUT,
     SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WINDOWPOS,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SHOWWINDOW,
-    WM_WINDOWPOSCHANGING, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT,
+    WM_NCDESTROY, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SHOWWINDOW,
+    WM_WINDOWPOSCHANGING, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT,
     WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
@@ -65,9 +61,9 @@ use config::{
 };
 use render::{ActiveTile, BarRenderer, RenderState};
 use taskbar::{
-    bind_owner, compute_layout, handle_tile_click, is_above_window, is_true_fullscreen,
-    monitor_bounds_for, resolve_placement, select_target_taskbar, shell_open, show_context_menu,
-    MenuResult, CMD_AUTOSTART, CMD_COMPACT, CMD_EXIT, CMD_GLASS, CMD_MON_FOLLOW, CMD_MON_PRIMARY,
+    compute_layout, handle_tile_click, is_first_child, is_window_rtl, monitor_bounds_for,
+    resolve_placement, select_target_taskbar, shell_open, show_context_menu, MenuResult,
+    CMD_AUTOSTART, CMD_COMPACT, CMD_EXIT, CMD_GLASS, CMD_MON_FOLLOW, CMD_MON_PRIMARY,
     CMD_MON_SPECIFIC_BASE, CMD_NETWORK, CMD_POS_AUTO, CMD_POS_LEFT, CMD_POS_RIGHT, CMD_RESMON,
     CMD_SHOW_DISK, CMD_SHOW_TEMP, CMD_SNOOZE, CMD_STORAGE, CMD_TASKMGR,
 };
@@ -75,52 +71,42 @@ use telemetry::{NetWatcher, Telemetry};
 use thermal::ThermalMonitor;
 use tooltip::TooltipWindow;
 
+const HOST_CLASS: &str = "BarVitalsHostWnd";
 const MAIN_CLASS: &str = "BarVitalsMainWnd";
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DPICHANGED_AFTERPARENT: u32 = 0x02E3;
 const WM_FOREGROUND_CHANGED: u32 = WM_APP + 1;
 const WM_OPEN_MENU: u32 = WM_APP + 2;
 const IDLE_INTERVAL_MS: i32 = 2000;
 const HOVER_INTERVAL_MS: i32 = 1000;
 const BAR_DIP_HEIGHT: f32 = 40.0;
 
-const FULLSCREEN_DEBOUNCE_MS: u64 = 160;
-
 static FG_EVENT_QUEUED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static APP: RefCell<Option<Box<AppState>>> = const { RefCell::new(None) };
-    static MAIN_HWND: RefCell<HWND> = RefCell::new(HWND::default());
+    static HOST_HWND: RefCell<HWND> = RefCell::new(HWND::default());
     static ALLOW_HIDE: Cell<bool> = const { Cell::new(false) };
 }
 
-fn apply_dwm_stability(hwnd: HWND) {
-    unsafe {
-        let on: u32 = 1;
-        let sz = std::mem::size_of::<u32>() as u32;
-        // Disable DWM fade/slide transitions, Aero Peek dimming, and Show Desktop swipe fading
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_TRANSITIONS_FORCEDISABLED,
-            &on as *const u32 as *const c_void,
-            sz,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_DISALLOW_PEEK,
-            &on as *const u32 as *const c_void,
-            sz,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_EXCLUDED_FROM_PEEK,
-            &on as *const u32 as *const c_void,
-            sz,
-        );
+fn schedule_reconcile() {
+    if !FG_EVENT_QUEUED.swap(true, Ordering::AcqRel) {
+        HOST_HWND.with(|h| {
+            let hwnd = *h.borrow();
+            if !hwnd.is_invalid() {
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_FOREGROUND_CHANGED, WPARAM(0), LPARAM(0));
+                }
+            } else {
+                FG_EVENT_QUEUED.store(false, Ordering::Release);
+            }
+        });
     }
 }
 
 struct AppState {
-    hwnd: HWND,
+    hinst: HINSTANCE,
+    bar_hwnd: HWND,
     wm_taskbar_created: u32,
     timer: HANDLE,
     current_timer_ms: i32,
@@ -140,8 +126,12 @@ struct AppState {
     total_dip_w: i32,
 
     scale: f32,
+    // Screen coordinates (used for positioning the floating tooltip above the taskbar)
     px_left: i32,
     px_top: i32,
+    // Parent-client coordinates inside Shell_TrayWnd / Shell_SecondaryTrayWnd
+    rel_left: i32,
+    rel_top: i32,
     px_w: i32,
     px_h: i32,
 
@@ -156,7 +146,6 @@ struct AppState {
     trimmed_once: bool,
     paused_for_session: bool,
     snooze_until: Option<Instant>,
-    fullscreen_since: Option<Instant>,
 }
 
 impl AppState {
@@ -187,16 +176,89 @@ impl AppState {
         self.current_timer_ms = 0;
     }
 
-    fn hide_bar(&mut self) {
+    fn destroy_bar_window(&mut self) {
         self.tooltip.hide();
-        if self.visible || unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+        self.tracking_mouse = false;
+        self.hovered_tile = -1;
+        self.pressed_tile = -1;
+        self.hover_since = None;
+        if !self.bar_hwnd.is_invalid() {
+            let old = self.bar_hwnd;
+            self.bar_hwnd = HWND::default();
+            self.bound_tray = HWND::default();
+            self.visible = false;
             ALLOW_HIDE.with(|c| c.set(true));
             unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                if IsWindow(old).as_bool() {
+                    let _ = DestroyWindow(old);
+                }
             }
             ALLOW_HIDE.with(|c| c.set(false));
+        } else {
+            self.bound_tray = HWND::default();
             self.visible = false;
         }
+    }
+
+    /// Ensures `bar_hwnd` exists as a native `WS_CHILD | WS_EX_LAYERED` window directly inside
+    /// `tray` (`Shell_TrayWnd` or `Shell_SecondaryTrayWnd`). Because it is part of the taskbar's
+    /// own DWM visual tree, it never flickers, fades, or disappears during 4-finger Show Desktop
+    /// swipes, Virtual Desktop transitions, or app minimize/restore animations.
+    fn ensure_bar_window(&mut self, tray: HWND) -> bool {
+        if tray.is_invalid() {
+            return false;
+        }
+        unsafe {
+            if !self.bar_hwnd.is_invalid() && IsWindow(self.bar_hwnd).as_bool() {
+                if self.bound_tray == tray && GetParent(self.bar_hwnd).ok() == Some(tray) {
+                    return true;
+                }
+                self.destroy_bar_window();
+            } else {
+                self.bar_hwnd = HWND::default();
+                self.bound_tray = HWND::default();
+                self.visible = false;
+            }
+
+            let cls_w = to_wide(MAIN_CLASS);
+            let title_w = to_wide("BarVitals");
+            match CreateWindowExW(
+                WS_EX_LAYERED,
+                PCWSTR(cls_w.as_ptr()),
+                PCWSTR(title_w.as_ptr()),
+                WS_CHILD | WS_CLIPSIBLINGS,
+                self.rel_left,
+                self.rel_top,
+                self.px_w.max(1),
+                self.px_h.max(1),
+                tray,
+                None,
+                self.hinst,
+                None,
+            ) {
+                Ok(h) => {
+                    self.bar_hwnd = h;
+                    self.bound_tray = tray;
+                    self.visible = false;
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+    }
+
+    fn hide_bar(&mut self) {
+        self.tooltip.hide();
+        if !self.bar_hwnd.is_invalid()
+            && (self.visible || unsafe { IsWindowVisible(self.bar_hwnd).as_bool() })
+        {
+            ALLOW_HIDE.with(|c| c.set(true));
+            unsafe {
+                let _ = ShowWindow(self.bar_hwnd, SW_HIDE);
+            }
+            ALLOW_HIDE.with(|c| c.set(false));
+        }
+        self.visible = false;
     }
 
     fn hit_test(&self, px_x: i32) -> i32 {
@@ -212,7 +274,7 @@ impl AppState {
     }
 
     fn render_now(&mut self, force: bool) {
-        if self.px_w <= 0 || self.px_h <= 0 || self.tile_count == 0 {
+        if self.bar_hwnd.is_invalid() || self.px_w <= 0 || self.px_h <= 0 || self.tile_count == 0 {
             return;
         }
         let st = RenderState {
@@ -224,13 +286,13 @@ impl AppState {
             light_theme: self.cfg.light_theme,
             glass_pill: self.cfg.glass_pill,
             scale: self.scale,
-            px_left: self.px_left,
-            px_top: self.px_top,
+            px_left: self.rel_left,
+            px_top: self.rel_top,
             px_width: self.px_w,
             px_height: self.px_h,
             sys_drive_label: self.cfg.sys_drive_label_str(),
         };
-        self.renderer.render(self.hwnd, &st, force);
+        self.renderer.render(self.bar_hwnd, &st, force);
     }
 
     fn place_and_render(&mut self, force: bool) {
@@ -242,7 +304,7 @@ impl AppState {
             self.snooze_until = None;
         }
 
-        let tb = match select_target_taskbar(&self.cfg, self.hwnd, self.bound_tray) {
+        let tb = match select_target_taskbar(&self.cfg, self.bar_hwnd, self.bound_tray) {
             Some(t) => t,
             None => {
                 self.hide_bar();
@@ -271,26 +333,9 @@ impl AppState {
         let collapsed = bar_h < (32.0 * self.scale) as i32
             || bar.top >= screen.bottom - (24.0 * self.scale) as i32;
         if collapsed {
-            self.fullscreen_since = None;
             self.hide_bar();
             return;
         }
-
-        if is_true_fullscreen(tray, tb.monitor, &screen) {
-            if self.visible {
-                // Debounce fullscreen hide by 160ms so transient 4-finger touchpad gestures,
-                // Virtual Desktop switches, and window minimize/restore animations never cause flicker.
-                let now = Instant::now();
-                let since = *self.fullscreen_since.get_or_insert(now);
-                if now.duration_since(since) < Duration::from_millis(FULLSCREEN_DEBOUNCE_MS) {
-                    self.set_timer_interval(FULLSCREEN_DEBOUNCE_MS as i64 + 20, IDLE_INTERVAL_MS);
-                    return;
-                }
-            }
-            self.hide_bar();
-            return;
-        }
-        self.fullscreen_since = None;
 
         let placement = resolve_placement(&tb, self.scale, self.cfg.position, &mut self.cached_start);
         let room_dip = placement.room_dip();
@@ -314,8 +359,8 @@ impl AppState {
             self.pressed_tile = -1;
         }
 
-        let old_left = self.px_left;
-        let old_top = self.px_top;
+        let old_rel_left = self.rel_left;
+        let old_rel_top = self.rel_top;
         let old_w = self.px_w;
         let old_h = self.px_h;
 
@@ -325,33 +370,45 @@ impl AppState {
         self.px_left = placement.compute_px_left(self.px_w);
         self.px_top = bar.top + (bar_h - self.px_h) / 2;
 
-        let geom_changed =
-            old_left != self.px_left || old_top != self.px_top || old_w != self.px_w || old_h != self.px_h;
+        let tray_rtl = is_window_rtl(tray);
+        self.rel_left = if tray_rtl {
+            bar.right - (self.px_left + self.px_w)
+        } else {
+            self.px_left - bar.left
+        };
+        self.rel_top = self.px_top - bar.top;
 
-        let os_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        let geom_changed = old_rel_left != self.rel_left
+            || old_rel_top != self.rel_top
+            || old_w != self.px_w
+            || old_h != self.px_h;
+
+        if !self.ensure_bar_window(tray) {
+            return;
+        }
+
+        let os_visible = unsafe { IsWindowVisible(self.bar_hwnd).as_bool() };
         let actually_visible = self.visible && os_visible;
 
-        bind_owner(self.hwnd, tray, &mut self.bound_tray);
         self.render_now(force || !actually_visible || geom_changed);
 
         unsafe {
             if !actually_visible {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                bind_owner(self.hwnd, tray, &mut self.bound_tray);
+                let _ = ShowWindow(self.bar_hwnd, SW_SHOWNOACTIVATE);
                 let _ = SetWindowPos(
-                    self.hwnd,
-                    HWND_TOPMOST,
-                    self.px_left,
-                    self.px_top,
+                    self.bar_hwnd,
+                    HWND_TOP,
+                    self.rel_left,
+                    self.rel_top,
                     self.px_w,
                     self.px_h,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
                 self.visible = true;
-            } else if !self.menu_open && !is_above_window(self.hwnd, tray) {
+            } else if !self.menu_open && !is_first_child(self.bar_hwnd, tray) {
                 let _ = SetWindowPos(
-                    self.hwnd,
-                    HWND_TOPMOST,
+                    self.bar_hwnd,
+                    HWND_TOP,
                     0,
                     0,
                     0,
@@ -379,7 +436,7 @@ impl AppState {
                 let screen = if self.cached_screen.right > self.cached_screen.left {
                     self.cached_screen
                 } else {
-                    monitor_bounds_for(self.hwnd)
+                    monitor_bounds_for(self.bar_hwnd)
                 };
                 self.tooltip.show_or_update(
                     &mut self.renderer.text,
@@ -440,11 +497,11 @@ impl AppState {
     }
 
     fn on_mouse_move(&mut self, px_x: i32) {
-        if !self.tracking_mouse {
+        if !self.tracking_mouse && !self.bar_hwnd.is_invalid() {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE,
-                hwndTrack: self.hwnd,
+                hwndTrack: self.bar_hwnd,
                 dwHoverTime: 0,
             };
             unsafe {
@@ -617,20 +674,12 @@ unsafe extern "system" fn fg_event_hook(
     _event_thread: u32,
     _event_time: u32,
 ) {
-    // Coalesce burst shell events (gestures, minimize/restore, desktop switch) into 1 posted check
-    if !FG_EVENT_QUEUED.swap(true, Ordering::AcqRel) {
-        MAIN_HWND.with(|h| {
-            let hwnd = *h.borrow();
-            if !hwnd.is_invalid() {
-                let _ = PostMessageW(hwnd, WM_FOREGROUND_CHANGED, WPARAM(0), LPARAM(0));
-            } else {
-                FG_EVENT_QUEUED.store(false, Ordering::Release);
-            }
-        });
-    }
+    // Coalesce burst shell events into 1 posted reconcile on the hidden host window
+    schedule_reconcile();
 }
 
-unsafe extern "system" fn main_wnd_proc(
+/// Window procedure for the embedded `WS_CHILD | WS_EX_LAYERED` bar inside `Shell_TrayWnd`.
+unsafe extern "system" fn bar_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -643,60 +692,64 @@ unsafe extern "system" fn main_wnd_proc(
         return LRESULT(MA_NOACTIVATE as isize);
     }
     if msg == WM_WINDOWPOSCHANGING {
-        // Synchronous zero-RefCell Z-order & visibility shield: prevents Show Desktop (Win+D /
-        // 4-finger swipe down), Virtual Desktop switches, and taskbar clicks from demoting or
-        // hiding BarVitals behind Shell_TrayWnd for even a single DWM frame.
+        // Keep our embedded child window pinned at HWND_TOP above DesktopWindowContentBridge
+        // and block any external SWP_HIDEWINDOW unless BarVitals itself requested hide_bar().
         if !ALLOW_HIDE.with(|c| c.get()) {
             let wp = &mut *(lparam.0 as *mut WINDOWPOS);
             wp.flags.0 &= !SWP_HIDEWINDOW.0;
             if (wp.flags.0 & SWP_NOZORDER.0) == 0 {
-                wp.hwndInsertAfter = HWND_TOPMOST;
+                wp.hwndInsertAfter = HWND_TOP;
             }
         }
         return LRESULT(0);
     }
     if msg == WM_SHOWWINDOW {
-        // If Windows externally hides our window (e.g. Show Desktop / Virtual Desktop transition)
-        // when we did not call hide_bar(), immediately schedule a self-heal check.
         if wparam.0 == 0 && !ALLOW_HIDE.with(|c| c.get()) {
-            if !FG_EVENT_QUEUED.swap(true, Ordering::AcqRel) {
-                let _ = PostMessageW(hwnd, WM_FOREGROUND_CHANGED, WPARAM(0), LPARAM(0));
-            }
+            schedule_reconcile();
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     if msg == WM_RBUTTONUP {
-        // Defer menu opening via posted message so WM_RBUTTONUP finishes cleanly first
-        let _ = PostMessageW(hwnd, WM_OPEN_MENU, WPARAM(0), LPARAM(0));
+        // Open the context menu on the top-level host window outside any child callback
+        HOST_HWND.with(|h| {
+            let host = *h.borrow();
+            if !host.is_invalid() {
+                let _ = PostMessageW(host, WM_OPEN_MENU, WPARAM(0), LPARAM(0));
+            }
+        });
         return LRESULT(0);
     }
-    if msg == WM_OPEN_MENU {
-        run_context_menu_unborrowed(hwnd);
+    if msg == WM_DPICHANGED_AFTERPARENT {
+        schedule_reconcile();
         return LRESULT(0);
     }
-    if msg == WM_FOREGROUND_CHANGED {
-        FG_EVENT_QUEUED.store(false, Ordering::Release);
+    if msg == WM_NCDESTROY {
+        // If explorer.exe restarts and destroys Shell_TrayWnd, clear our child handle cleanly
+        // without exiting; TaskbarCreated on host_hwnd will seamlessly re-embed BarVitals.
+        APP.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                if let Some(app) = borrow.as_mut() {
+                    if app.bar_hwnd == hwnd {
+                        app.bar_hwnd = HWND::default();
+                        app.bound_tray = HWND::default();
+                        app.visible = false;
+                        app.tracking_mouse = false;
+                    }
+                }
+            }
+        });
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
-    // Fast-path filter: never borrow APP on synchronous Win32 layout/paint/z-order messages
-    // (WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED, WM_SHOWWINDOW, WM_NCHITTEST, etc.)
-    let is_known_msg = matches!(
+    let is_bar_msg = matches!(
         msg,
-        WM_FOREGROUND_CHANGED
-            | WM_MOUSEMOVE
-            | WM_MOUSELEAVE
-            | WM_LBUTTONDOWN
-            | WM_LBUTTONUP
-            | WM_MBUTTONUP
-            | WM_DISPLAYCHANGE
-            | WM_DPICHANGED
-            | WM_SETTINGCHANGE
-            | WM_WTSSESSION_CHANGE
-            | WM_POWERBROADCAST
+        WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONUP
     );
+    if !is_bar_msg {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
 
     let handled = APP.with(|cell| {
-        // try_borrow_mut guarantees zero re-entrancy panics even during nested Win32 callbacks
         let mut borrow = match cell.try_borrow_mut() {
             Ok(b) => b,
             Err(_) => return false,
@@ -705,26 +758,7 @@ unsafe extern "system" fn main_wnd_proc(
             Some(a) => a,
             None => return false,
         };
-
-        if app.wm_taskbar_created != 0 && msg == app.wm_taskbar_created {
-            app.bound_tray = HWND::default();
-            app.cached_start = HWND::default();
-            app.cached_screen = RECT::default();
-            app.place_and_render(true);
-            return true;
-        }
-
-        if !is_known_msg {
-            return false;
-        }
-
         match msg {
-            WM_FOREGROUND_CHANGED => {
-                if !app.paused_for_session && app.snooze_until.is_none() && !app.menu_open {
-                    app.place_and_render(false);
-                }
-                true
-            }
             WM_MOUSEMOVE => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 app.on_mouse_move(x);
@@ -758,6 +792,72 @@ unsafe extern "system" fn main_wnd_proc(
             }
             WM_MBUTTONUP => {
                 shell_open("resmon.exe", None);
+                true
+            }
+            _ => false,
+        }
+    });
+
+    if handled {
+        LRESULT(0)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// Window procedure for the hidden top-level host window that survives explorer.exe restarts,
+/// receives top-level broadcasts (TaskbarCreated, display/session/power), and owns context menus.
+unsafe extern "system" fn host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_OPEN_MENU {
+        run_context_menu_unborrowed(hwnd);
+        return LRESULT(0);
+    }
+    if msg == WM_FOREGROUND_CHANGED {
+        FG_EVENT_QUEUED.store(false, Ordering::Release);
+    }
+
+    let is_known_msg = matches!(
+        msg,
+        WM_FOREGROUND_CHANGED
+            | WM_DISPLAYCHANGE
+            | WM_DPICHANGED
+            | WM_SETTINGCHANGE
+            | WM_WTSSESSION_CHANGE
+            | WM_POWERBROADCAST
+    );
+
+    let handled = APP.with(|cell| {
+        let mut borrow = match cell.try_borrow_mut() {
+            Ok(b) => b,
+            Err(_) => return false,
+        };
+        let app = match borrow.as_mut() {
+            Some(a) => a,
+            None => return false,
+        };
+
+        if app.wm_taskbar_created != 0 && msg == app.wm_taskbar_created {
+            app.destroy_bar_window();
+            app.cached_start = HWND::default();
+            app.cached_screen = RECT::default();
+            app.place_and_render(true);
+            return true;
+        }
+
+        if !is_known_msg {
+            return false;
+        }
+
+        match msg {
+            WM_FOREGROUND_CHANGED => {
+                if !app.paused_for_session && app.snooze_until.is_none() && !app.menu_open {
+                    app.place_and_render(false);
+                }
                 true
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
@@ -857,6 +957,7 @@ fn main() {
             .map(|h| HINSTANCE(h.0))
             .unwrap_or_default();
 
+        let host_cls_w = to_wide(HOST_CLASS);
         let cls_w = to_wide(MAIN_CLASS);
         let hicon_big = LoadImageW(
             hinst,
@@ -879,9 +980,20 @@ fn main() {
         .map(|h| HICON(h.0))
         .unwrap_or_default();
 
-        let wc = WNDCLASSEXW {
+        let host_wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(main_wnd_proc),
+            lpfnWndProc: Some(host_wnd_proc),
+            hInstance: hinst,
+            hIcon: hicon_big,
+            hIconSm: hicon_sm,
+            lpszClassName: PCWSTR(host_cls_w.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&host_wc);
+
+        let bar_wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(bar_wnd_proc),
             hInstance: hinst,
             hIcon: hicon_big,
             hIconSm: hicon_sm,
@@ -889,18 +1001,18 @@ fn main() {
             lpszClassName: PCWSTR(cls_w.as_ptr()),
             ..Default::default()
         };
-        let _ = RegisterClassExW(&wc);
+        let _ = RegisterClassExW(&bar_wc);
 
         let title_w = to_wide("BarVitals");
-        let hwnd = match CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE,
-            PCWSTR(cls_w.as_ptr()),
+        let host_hwnd = match CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            PCWSTR(host_cls_w.as_ptr()),
             PCWSTR(title_w.as_ptr()),
             WS_POPUP,
             0,
             0,
-            1,
-            1,
+            0,
+            0,
             HWND::default(),
             None,
             hinst,
@@ -914,15 +1026,14 @@ fn main() {
             }
         };
 
-        apply_dwm_stability(hwnd);
-        MAIN_HWND.with(|slot| *slot.borrow_mut() = hwnd);
+        HOST_HWND.with(|slot| *slot.borrow_mut() = host_hwnd);
 
-        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        let _ = WTSRegisterSessionNotification(host_hwnd, NOTIFY_FOR_THIS_SESSION);
 
         let timer = match CreateWaitableTimerExW(None, None, 0, TIMER_ALL_ACCESS.0) {
             Ok(t) => t,
             Err(_) => {
-                let _ = DestroyWindow(hwnd);
+                let _ = DestroyWindow(host_hwnd);
                 CoUninitialize();
                 let _ = CloseHandle(mutex);
                 return;
@@ -933,7 +1044,7 @@ fn main() {
             Ok(r) => r,
             Err(_) => {
                 let _ = CloseHandle(timer);
-                let _ = DestroyWindow(hwnd);
+                let _ = DestroyWindow(host_hwnd);
                 CoUninitialize();
                 let _ = CloseHandle(mutex);
                 return;
@@ -948,7 +1059,7 @@ fn main() {
             Ok(t) => t,
             Err(_) => {
                 let _ = CloseHandle(timer);
-                let _ = DestroyWindow(hwnd);
+                let _ = DestroyWindow(host_hwnd);
                 CoUninitialize();
                 let _ = CloseHandle(mutex);
                 return;
@@ -966,7 +1077,8 @@ fn main() {
         thermal.sample();
 
         let mut app = Box::new(AppState {
-            hwnd,
+            hinst,
+            bar_hwnd: HWND::default(),
             wm_taskbar_created,
             timer,
             current_timer_ms: 0,
@@ -984,6 +1096,8 @@ fn main() {
             scale: 1.0,
             px_left: 0,
             px_top: 0,
+            rel_left: 0,
+            rel_top: 0,
             px_w: 0,
             px_h: 0,
             visible: false,
@@ -996,7 +1110,6 @@ fn main() {
             trimmed_once: false,
             paused_for_session: false,
             snooze_until: None,
-            fullscreen_since: None,
         });
 
         app.place_and_render(true);
@@ -1110,9 +1223,13 @@ fn main() {
         }
         drop(net_watcher);
         drop(theme_watcher);
-        APP.with(|cell| *cell.borrow_mut() = None);
-        let _ = WTSUnRegisterSessionNotification(hwnd);
-        let _ = DestroyWindow(hwnd);
+        APP.with(|cell| {
+            if let Some(mut app) = cell.borrow_mut().take() {
+                app.destroy_bar_window();
+            }
+        });
+        let _ = WTSUnRegisterSessionNotification(host_hwnd);
+        let _ = DestroyWindow(host_hwnd);
         let _ = CloseHandle(timer);
         CoUninitialize();
         let _ = CloseHandle(mutex);

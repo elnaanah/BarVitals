@@ -4,18 +4,14 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITORINFOEXW,
     MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, ShellExecuteW, QUNS_PRESENTATION_MODE,
-    QUNS_RUNNING_D3D_FULL_SCREEN,
-};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, EnumChildWindows, FindWindowExW, FindWindowW,
-    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenuEx, GWLP_HWNDPARENT, GWL_STYLE,
-    GW_HWNDPREV, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    MONITORINFOF_PRIMARY, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LAYOUTRTL, TPM_LEFTALIGN,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
+    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic,
+    IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow, TrackPopupMenuEx, GWL_EXSTYLE,
+    GW_CHILD, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MONITORINFOF_PRIMARY,
+    SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LAYOUTRTL, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_NULL, WS_EX_LAYOUTRTL,
 };
 
 use crate::config::{read_taskbar_left_aligned, to_wide, AppConfig, BarPosition, MonitorMode};
@@ -190,6 +186,7 @@ fn is_shell_chrome_class(name: &str) -> bool {
             | "NativeHWNDHost"
             | "DesktopBackgroundClass"
             | "Dwm"
+            | "BarVitalsHostWnd"
             | "BarVitalsMainWnd"
             | "BarVitalsTipWnd"
     )
@@ -267,18 +264,20 @@ pub fn select_target_taskbar(
     }
 }
 
-pub fn bind_owner(hwnd: HWND, tray: HWND, bound_tray: &mut HWND) {
-    if hwnd.is_invalid() || tray.is_invalid() {
-        return;
+pub fn is_first_child(hwnd: HWND, parent: HWND) -> bool {
+    if hwnd.is_invalid() || parent.is_invalid() {
+        return false;
     }
     unsafe {
-        let cur = GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT);
-        if *bound_tray == tray && cur == tray.0 as isize {
-            return;
-        }
-        SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, tray.0 as isize);
-        *bound_tray = tray;
+        matches!(GetWindow(parent, GW_CHILD), Ok(first) if first == hwnd)
     }
+}
+
+pub fn is_window_rtl(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    unsafe { (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & (WS_EX_LAYOUTRTL.0 as isize)) != 0 }
 }
 
 pub fn monitor_bounds_for(hwnd: HWND) -> RECT {
@@ -471,90 +470,6 @@ pub fn resolve_placement(
             }
         }
     }
-}
-
-pub fn is_true_fullscreen(tray: HWND, tray_monitor: HMONITOR, screen: &RECT) -> bool {
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_invalid()
-            || fg == tray
-            || !IsWindowVisible(fg).as_bool()
-            || IsIconic(fg).as_bool()
-        {
-            return false;
-        }
-
-        let fg_on_same_monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == tray_monitor;
-        if !fg_on_same_monitor {
-            return false;
-        }
-
-        let mut cls = [0u16; 64];
-        let len = GetClassNameW(fg, &mut cls) as usize;
-        let name = String::from_utf16_lossy(&cls[..len]);
-        if is_shell_chrome_class(&name) {
-            return false;
-        }
-
-        // Never treat explorer.exe shell chrome / touchpad gesture overlays as fullscreen apps
-        // (allow CabinetWClass only so F11 File Explorer still behaves normally).
-        let mut tray_pid: u32 = 0;
-        let mut fg_pid: u32 = 0;
-        GetWindowThreadProcessId(tray, Some(&mut tray_pid));
-        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-        if tray_pid != 0 && fg_pid == tray_pid && name != "CabinetWClass" {
-            return false;
-        }
-
-        // Only honor D3D fullscreen / presentation mode (NOT QUNS_BUSY, which fires transiently
-        // during Windows 11 touchpad gestures, Show Desktop, and Virtual Desktop switches).
-        if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
-                return true;
-            }
-        }
-
-        let mut fg_rect = RECT::default();
-        if GetWindowRect(fg, &mut fg_rect).is_err() {
-            return false;
-        }
-        let covers_all = fg_rect.left <= screen.left
-            && fg_rect.top <= screen.top
-            && fg_rect.right >= screen.right
-            && fg_rect.bottom >= screen.bottom;
-        if !covers_all {
-            return false;
-        }
-
-        // If Shell_TrayWnd is still above fg in Z-order, the taskbar is NOT obscured by fg
-        // (e.g. borderless desktop/shell overlays or gesture windows).
-        if is_above_window(tray, fg) {
-            return false;
-        }
-
-        let style = GetWindowLongPtrW(fg, GWL_STYLE);
-        let has_caption = (style & 0x00C0_0000) == 0x00C0_0000;
-        !has_caption
-    }
-}
-
-pub fn is_above_window(hwnd: HWND, target: HWND) -> bool {
-    if hwnd.is_invalid() || target.is_invalid() {
-        return false;
-    }
-    unsafe {
-        let mut cur = GetWindow(target, GW_HWNDPREV).unwrap_or_default();
-        for _ in 0..64 {
-            if cur.is_invalid() {
-                break;
-            }
-            if cur == hwnd {
-                return true;
-            }
-            cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
-        }
-    }
-    false
 }
 
 fn push_tile(out: &mut [ActiveTile; 5], count: &mut usize, x: &mut f32, kind: TileKind, w: f32) {
