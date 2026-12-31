@@ -23,7 +23,7 @@
     "autoupdate": {
         "architecture": {
             "64bit": {
-                "url": "https://github.com/elnaanah/BarVitals/releases/download/v2.1.0/BarVitals.exe",
+                "url": "https://github.com/elnaanah/BarVitals/releases/download/v$version/BarVitals.exe",
                 "hash": {
                     "url": "$url.sha256"
                 }

@@ -21,11 +21,11 @@ $url = "https://github.com/elnaanah/BarVitals/releases/download/v$Version/BarVit
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
-# 1. Update Scoop manifest (lowercase hash is Scoop convention)
+# 1. Update Scoop manifest (lowercase hash is Scoop convention; preserve v$version in autoupdate)
 $scoopPath = Join-Path $repoRoot "bucket\barvitals.json"
 $scoopJson = Get-Content $scoopPath -Raw
 $scoopJson = [regex]::Replace($scoopJson, '"version"\s*:\s*"[^"]+"', "`"version`": `"$Version`"")
-$scoopJson = [regex]::Replace($scoopJson, '"url"\s*:\s*"https://github\.com/elnaanah/BarVitals/releases/download/v[^/]+/BarVitals\.exe"', "`"url`": `"$url`"")
+$scoopJson = [regex]::Replace($scoopJson, '"url"\s*:\s*"https://github\.com/elnaanah/BarVitals/releases/download/v[0-9]+\.[0-9]+\.[0-9]+/BarVitals\.exe"', "`"url`": `"$url`"")
 $scoopJson = [regex]::Replace($scoopJson, '"hash"\s*:\s*"[0-9a-fA-F]{64}"', "`"hash`": `"$($Sha256.ToLowerInvariant())`"")
 [System.IO.File]::WriteAllText($scoopPath, $scoopJson, $utf8NoBom)
 
