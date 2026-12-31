@@ -1,4 +1,4 @@
-# Created for BarVitals (https://github.com/elnaanah/BarVitals)
+﻿# Created for BarVitals (https://github.com/elnaanah/BarVitals)
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 
 PackageIdentifier: elnaanah.BarVitals
@@ -9,6 +9,6 @@ Commands:
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/elnaanah/BarVitals/releases/download/v2.1.0/BarVitals.exe
-    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    InstallerSha256: 0BBA19F8CE0E83C357E70A820400009FD9F4B033B0F78404AA4BC512C83400FE
 ManifestType: installer
 ManifestVersion: 1.6.0

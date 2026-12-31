@@ -1,4 +1,4 @@
-# Created for BarVitals (https://github.com/elnaanah/BarVitals)
+﻿# Created for BarVitals (https://github.com/elnaanah/BarVitals)
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 
 PackageIdentifier: elnaanah.BarVitals
@@ -17,7 +17,7 @@ Description: >-
   BarVitals is a zero-flicker, standalone native Rust system monitor designed for the Windows 11
   taskbar. It displays live CPU, RAM, CPU/GPU temperatures (with zero discrete GPU wakeups in D3),
   physical-only network throughput, and system drive usage using Pure-Rust Sub-Pixel SDF vector
-  primitives and DirectWrite typography—requiring no .NET/WebView/Electron runtime, no explorer.exe
+  primitives and DirectWrite typographyâ€”requiring no .NET/WebView/Electron runtime, no explorer.exe
   injection, no kernel drivers, and no administrator privileges.
 Moniker: barvitals
 Tags:
