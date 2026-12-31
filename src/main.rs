@@ -38,26 +38,31 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetWindowRect, IsWindowVisible, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetWindowPos,
-    ShowWindow, TranslateMessage, EVENT_SYSTEM_FOREGROUND, HWND_TOPMOST, IDC_ARROW,
-    MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
-    PBT_APMSUSPEND, PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    GetSystemMetrics, IsWindowVisible, LoadCursorW, LoadImageW, MsgWaitForMultipleObjectsEx,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetWindowPos, ShowWindow, TranslateMessage, EVENT_SYSTEM_FOREGROUND, HICON, HWND_TOPMOST,
+    IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PM_REMOVE, QS_ALLINPUT,
+    SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_POWERBROADCAST, WM_QUIT,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_CONSOLE_CONNECT,
-    WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT,
+    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
-use config::{set_auto_start, to_wide, write_app_bool, AppConfig, ThemeWatcher};
+use config::{
+    set_auto_start, to_wide, write_app_bool, write_app_dword, write_app_string, AppConfig,
+    BarPosition, MonitorMode, ThemeWatcher,
+};
 use render::{ActiveTile, BarRenderer, RenderState};
 use taskbar::{
-    bind_owner, compute_layout, find_tray, handle_tile_click, is_above_window, is_true_fullscreen,
-    measure_start_left, monitor_bounds_for, shell_open, show_context_menu, CMD_AUTOSTART,
-    CMD_COMPACT, CMD_EXIT, CMD_GLASS, CMD_NETWORK, CMD_RESMON, CMD_SHOW_DISK, CMD_SHOW_TEMP,
-    CMD_SNOOZE, CMD_STORAGE, CMD_TASKMGR,
+    bind_owner, compute_layout, handle_tile_click, is_above_window, is_true_fullscreen,
+    monitor_bounds_for, resolve_placement, select_target_taskbar, shell_open, show_context_menu,
+    MenuResult, CMD_AUTOSTART, CMD_COMPACT, CMD_EXIT, CMD_GLASS, CMD_MON_FOLLOW, CMD_MON_PRIMARY,
+    CMD_MON_SPECIFIC_BASE, CMD_NETWORK, CMD_POS_AUTO, CMD_POS_LEFT, CMD_POS_RIGHT, CMD_RESMON,
+    CMD_SHOW_DISK, CMD_SHOW_TEMP, CMD_SNOOZE, CMD_STORAGE, CMD_TASKMGR,
 };
 use telemetry::{NetWatcher, Telemetry};
 use thermal::ThermalMonitor;
@@ -196,33 +201,41 @@ impl AppState {
             self.snooze_until = None;
         }
 
-        let tray = find_tray();
-        let mut bar = RECT::default();
-        let tray_ok = !tray.is_invalid()
-            && unsafe { IsWindowVisible(tray).as_bool() && GetWindowRect(tray, &mut bar).is_ok() };
+        let tb = match select_target_taskbar(&self.cfg, self.hwnd, self.bound_tray) {
+            Some(t) => t,
+            None => {
+                self.hide_bar();
+                return;
+            }
+        };
+        let tray = tb.hwnd;
+        let bar = tb.rect;
+        let tray_ok = !tray.is_invalid() && unsafe { IsWindowVisible(tray).as_bool() };
         if !tray_ok {
             self.hide_bar();
             return;
         }
 
+        if tray != self.bound_tray {
+            self.cached_start = HWND::default();
+        }
+
         let dpi = unsafe { GetDpiForWindow(tray) };
         self.scale = if dpi > 0 { (dpi as f32) / 96.0 } else { 1.0 };
 
-        if self.cached_screen.right == 0 {
-            self.cached_screen = monitor_bounds_for(tray);
-        }
-        let screen = self.cached_screen;
+        let screen = tb.monitor_rect;
+        self.cached_screen = screen;
 
         let bar_h = bar.bottom - bar.top;
         let collapsed = bar_h < (32.0 * self.scale) as i32
             || bar.top >= screen.bottom - (24.0 * self.scale) as i32;
-        if collapsed || is_true_fullscreen(tray, &screen) {
+        if collapsed || is_true_fullscreen(tray, tb.monitor, &screen) {
             self.hide_bar();
             return;
         }
 
-        let start_left = measure_start_left(tray, &bar, self.scale, &mut self.cached_start);
-        let room_dip = (((start_left - bar.left) as f32) / self.scale) as i32 - 18;
+        let placement = resolve_placement(&tb, self.scale, self.cfg.position, &mut self.cached_start);
+        let room_dip = placement.room_dip();
         let has_temp_sensor = self.thermal.state.cpu_valid || self.thermal.state.gpu_found;
 
         let (cnt, tot_dip) =
@@ -243,14 +256,22 @@ impl AppState {
             self.pressed_tile = -1;
         }
 
+        let old_left = self.px_left;
+        let old_top = self.px_top;
+        let old_w = self.px_w;
+        let old_h = self.px_h;
+
         self.px_w = ((self.total_dip_w as f32) * self.scale).round() as i32;
         self.px_h = (bar_h - (6.0 * self.scale).round() as i32)
             .min((BAR_DIP_HEIGHT * self.scale).round() as i32);
-        self.px_left = bar.left + (8.0 * self.scale).round() as i32;
+        self.px_left = placement.compute_px_left(self.px_w);
         self.px_top = bar.top + (bar_h - self.px_h) / 2;
 
+        let geom_changed =
+            old_left != self.px_left || old_top != self.px_top || old_w != self.px_w || old_h != self.px_h;
+
         bind_owner(self.hwnd, tray, &mut self.bound_tray);
-        self.render_now(force || !self.visible);
+        self.render_now(force || !self.visible || geom_changed);
 
         unsafe {
             if !self.visible {
@@ -294,7 +315,7 @@ impl AppState {
                 self.telemetry.refresh_top_apps_if_needed();
                 let anchor_x = self.px_left
                     + (self.tiles[self.hovered_tile as usize].x * self.scale).round() as i32;
-                let screen = if self.cached_screen.right > 0 {
+                let screen = if self.cached_screen.right > self.cached_screen.left {
                     self.cached_screen
                 } else {
                     monitor_bounds_for(self.hwnd)
@@ -406,8 +427,8 @@ impl AppState {
         }
     }
 
-    fn apply_menu_command(&mut self, cmd: u32) {
-        match cmd {
+    fn apply_menu_command(&mut self, res: MenuResult) {
+        match res.cmd {
             CMD_TASKMGR => shell_open("taskmgr.exe", None),
             CMD_RESMON => shell_open("resmon.exe", None),
             CMD_NETWORK => shell_open("ms-settings:network-status", None),
@@ -434,6 +455,43 @@ impl AppState {
                 self.cfg.glass_pill = !self.cfg.glass_pill;
                 write_app_bool("GlassPill", self.cfg.glass_pill);
                 self.render_now(true);
+            }
+            CMD_POS_AUTO => {
+                self.cfg.position = BarPosition::Auto;
+                write_app_dword("Position", BarPosition::Auto as u32);
+                self.place_and_render(true);
+            }
+            CMD_POS_LEFT => {
+                self.cfg.position = BarPosition::Left;
+                write_app_dword("Position", BarPosition::Left as u32);
+                self.place_and_render(true);
+            }
+            CMD_POS_RIGHT => {
+                self.cfg.position = BarPosition::Right;
+                write_app_dword("Position", BarPosition::Right as u32);
+                self.place_and_render(true);
+            }
+            CMD_MON_PRIMARY => {
+                self.cfg.monitor_mode = MonitorMode::Primary;
+                write_app_dword("MonitorMode", MonitorMode::Primary as u32);
+                self.cached_start = HWND::default();
+                self.place_and_render(true);
+            }
+            CMD_MON_FOLLOW => {
+                self.cfg.monitor_mode = MonitorMode::FollowActive;
+                write_app_dword("MonitorMode", MonitorMode::FollowActive as u32);
+                self.cached_start = HWND::default();
+                self.place_and_render(true);
+            }
+            cmd if cmd >= CMD_MON_SPECIFIC_BASE => {
+                if let Some(dev) = res.selected_device {
+                    self.cfg.monitor_mode = MonitorMode::Specific;
+                    self.cfg.monitor_device = dev.clone();
+                    write_app_dword("MonitorMode", MonitorMode::Specific as u32);
+                    write_app_string("MonitorDevice", &dev);
+                    self.cached_start = HWND::default();
+                    self.place_and_render(true);
+                }
             }
             CMD_AUTOSTART => {
                 self.cfg.auto_start = !self.cfg.auto_start;
@@ -475,14 +533,14 @@ fn run_context_menu_unborrowed(hwnd: HWND) {
     unsafe {
         let _ = GetCursorPos(&mut pt);
     }
-    let cmd = show_context_menu(hwnd, pt, &cfg_snap);
+    let res = show_context_menu(hwnd, pt, &cfg_snap);
 
     APP.with(|cell| {
         if let Ok(mut borrow) = cell.try_borrow_mut() {
             if let Some(app) = borrow.as_mut() {
                 app.menu_open = false;
-                if cmd != 0 {
-                    app.apply_menu_command(cmd);
+                if res.cmd != 0 {
+                    app.apply_menu_command(res);
                 }
             }
         }
@@ -619,7 +677,8 @@ unsafe extern "system" fn main_wnd_proc(
             }
             WM_SETTINGCHANGE => {
                 app.cfg.light_theme = config::read_light_theme();
-                app.render_now(true);
+                app.cached_start = HWND::default();
+                app.place_and_render(true);
                 true
             }
             WM_WTSSESSION_CHANGE => {
@@ -707,10 +766,33 @@ fn main() {
             .unwrap_or_default();
 
         let cls_w = to_wide(MAIN_CLASS);
+        let hicon_big = LoadImageW(
+            hinst,
+            PCWSTR(1usize as *const u16),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_DEFAULTCOLOR,
+        )
+        .map(|h| HICON(h.0))
+        .unwrap_or_default();
+        let hicon_sm = LoadImageW(
+            hinst,
+            PCWSTR(1usize as *const u16),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        )
+        .map(|h| HICON(h.0))
+        .unwrap_or_default();
+
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(main_wnd_proc),
             hInstance: hinst,
+            hIcon: hicon_big,
+            hIconSm: hicon_sm,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: PCWSTR(cls_w.as_ptr()),
             ..Default::default()

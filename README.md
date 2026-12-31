@@ -1,10 +1,10 @@
 # BarVitals
 
-> Ultra-lightweight, zero-flicker, **native Rust** system monitor built for the empty left space of the centered Windows 11 taskbar.
+> Ultra-lightweight, zero-flicker, **native Rust** system monitor built for the Windows 11 taskbar (centered, left-aligned, and multi-monitor).
 
 ![BarVitals running natively on the Windows 11 taskbar](assets/preview.png)
 
-**BarVitals v2.0** is engineered from the ground up in **Rust + Win32 + DirectWrite + Pure-Rust Sub-Pixel SDF** to look, feel, and behave like a built-in Windows 11 shell component — without `explorer.exe` DLL injection, without `.NET`/WebView/Electron runtimes, without `Direct2D`/`D3D10Warp` thread pools, without kernel drivers (`WinRing0`/`PawnIO`), without administrator privileges, and without ever waking a sleeping discrete laptop GPU.
+**BarVitals v2.1** is engineered from the ground up in **Rust + Win32 + DirectWrite + Pure-Rust Sub-Pixel SDF** to look, feel, and behave like a built-in Windows 11 shell component — without `explorer.exe` DLL injection, without `.NET`/WebView/Electron runtimes, without `Direct2D`/`D3D10Warp` thread pools, without kernel drivers (`WinRing0`/`PawnIO`), without administrator privileges, and without ever waking a sleeping discrete laptop GPU.
 
 ---
 
@@ -19,7 +19,8 @@
   - **Physical-Only Network Throughput** — Zero-allocation `iphlpapi.dll` (`GetIfTable2` + `GetIfEntry2`) filtering out VPN tunnels (`ProtonVPN`, `WireGuard`, `Tailscale`, `OpenVPN`) and virtual adapters (`WSL vEthernet`, `Hyper-V`, `Loopback`) so speeds reflect true physical Wi-Fi / Ethernet traffic.
   - **System Drive Ring** — Automatically detects the Windows system drive (`C:`, etc.) and displays free capacity & usage ring.
 - **Streamlined Fluent Hover Card (English LTR)** — Custom rounded DirectWrite popup showing only non-redundant diagnostic details on hover: exact `RAM` GB used/total/free, `Top` 3 RAM-consuming apps via native `NtQuerySystemInformation(SystemProcessInformation)`, secondary local `Disks`, and `Session` traffic + uptime (+ `VPN` / `GPU Sleep` badges only when active).
-- **Zero-Flicker Taskbar Attachment** — Owned by `Shell_TrayWnd` via `GWLP_HWNDPARENT`, recovers automatically after `explorer.exe` restarts (`TaskbarCreated`), adapts dynamically when taskbar icons grow toward the left, and hides instantaneously during fullscreen games/videos via `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` + `SHQueryUserNotificationState`.
+- **Zero-Flicker Taskbar Attachment & Broad Compatibility** — Owned by `Shell_TrayWnd` (or `Shell_SecondaryTrayWnd`) via `GWLP_HWNDPARENT`, recovers automatically after `explorer.exe` restarts (`TaskbarCreated`), adapts dynamically to both **Centered** and **Left-aligned** Windows 11 taskbars (automatically placing next to the system tray/clock when left space is unavailable), supports **multi-monitor setups** (`Primary`, `Follow Active Window`, or any specific display), and hides instantaneously per-monitor during fullscreen games/videos via `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` + `SHQueryUserNotificationState`.
+- **Native Windows Identity** — Embeds a crisp multi-resolution vector icon (`16px–256px`), official PE `VS_VERSION_INFO` metadata, and a Windows 11 `PerMonitorV2` + `asInvoker` manifest directly inside `BarVitals.exe` via a pure-Rust `build.rs` (zero external `rc.exe` / `windres.exe` dependencies).
 - **Event-Driven & Battery-Friendly** — Uses kernel **Timer Coalescing** (`SetWaitableTimerEx`), Windows 11 **EcoQoS** (`ProcessPowerThrottling`) + `BelowNormal` priority, and pauses completely on screen lock or sleep (`WM_WTSSESSION_CHANGE` / `WM_POWERBROADCAST`).
 - **Auto-Localized Context Menu** — Displays in Arabic (RTL) when Windows UI language is Arabic, and English (LTR) otherwise.
 
@@ -99,8 +100,9 @@ flowchart TB
 | `src/tooltip.rs` | Custom rounded Fluent layered popup window (`RAM`, `Top`, `Disks`, `Session`) in English LTR |
 | `src/telemetry.rs` | Native CPU, RAM, physical-only network (`GetIfTable2`/`GetIfEntry2` + `NotifyIpInterfaceChange`), fixed drives, and `NtQuerySystemInformation` Top-3 RAM apps |
 | `src/thermal.rs` | Persistent `pdh.dll` CPU thermal zone + `cfgmgr32.dll` `D0/D3` power guard + dynamic `gdi32.dll` WDDM `D3DKMT` GPU temperature |
-| `src/taskbar.rs` | `Shell_TrayWnd` owner binding, Start-button collision measurement, fullscreen detection, dynamic 5-tile priority layout, and native localized context menu |
-| `src/config.rs` | Per-user Registry preferences (`HKCU\Software\BarVitals`), AutoStart (`Run` key), theme watcher (`RegNotifyChangeKeyValue`), UI language & system drive detection |
+| `src/taskbar.rs` | Multi-monitor taskbar enumeration (`Shell_TrayWnd` + `Shell_SecondaryTrayWnd`), centered & left-aligned taskbar zone resolution, per-monitor fullscreen detection, dynamic 5-tile priority layout, and native localized context menu |
+| `src/config.rs` | Per-user Registry preferences (`HKCU\Software\BarVitals`), AutoStart (`Run` key), theme watcher (`RegNotifyChangeKeyValue`), taskbar alignment & system drive detection |
+| `build.rs` | Zero-dependency pure-Rust Windows resource compiler embedding `BarVitals.ico`, `VS_VERSION_INFO`, and Windows 11 `PerMonitorV2` manifest into both MSVC (`.res`) and GNU (`.o`) builds |
 
 ### Native Windows API Stack
 
@@ -121,14 +123,22 @@ flowchart TB
 
 ## 🚀 Quick Start
 
-### Option 1 — Download Prebuilt Binary (Fastest, No Rust Required)
+### Option 1 — Install via Scoop (One-Command)
+```powershell
+scoop bucket add barvitals https://github.com/elnaanah/BarVitals
+scoop install barvitals
+```
+
+### Option 2 — Download Prebuilt Binary (No Rust Required)
 1. Download `BarVitals.exe` from the [**Releases**](https://github.com/elnaanah/BarVitals/releases) page.
 2. Run `BarVitals.exe` directly — or install it with Start Menu shortcut & Windows Auto-Start:
    ```powershell
    .\install.ps1 -PrebuiltExe .\BarVitals.exe
    ```
 
-### Option 2 — Build & Install from Source (Rust)
+> **WinGet Packaging:** Validated multi-file WinGet manifests (`elnaanah.BarVitals`) are maintained in [`packaging/winget/`](packaging/winget/manifests/e/elnaanah/BarVitals) and ready for `microsoft/winget-pkgs` submission (validated via `winget validate`).
+
+### Option 3 — Build & Install from Source (Rust)
 Requires [Rust](https://rustup.rs/) (`stable-x86_64-pc-windows-gnu` or `stable-x86_64-pc-windows-msvc`):
 
 ```powershell
@@ -163,9 +173,9 @@ Cleanly stops `BarVitals`, removes `%LOCALAPPDATA%\BarVitals`, deletes the Start
 | **Left-click `SSD`** | Opens This PC in File Explorer |
 | **Middle-click anywhere** | Opens Resource Monitor (`resmon.exe`) |
 | **Hover over any tile** | Shows Fluent English LTR diagnostic card (`RAM`, `Top`, `Disks`, `Session`) |
-| **Right-click anywhere** | Opens settings menu (Temperatures, System Drive, Compact Mode, Glass Pill, Auto-Start, Snooze 1m, Exit) |
+| **Right-click anywhere** | Opens settings menu (Temperatures, System Drive, Compact Mode, Glass Pill, Taskbar Position: Auto/Left/Right, Display: Primary/Follow Active/Specific Monitor, Auto-Start, Snooze 1m, Exit) |
 
-All preferences persist under `HKCU\Software\BarVitals` (`ShowTemp`, `ShowDisk`, `Compact`, `GlassPill`).
+All preferences persist under `HKCU\Software\BarVitals` (`ShowTemp`, `ShowDisk`, `Compact`, `GlassPill`, `Position`, `MonitorMode`, `MonitorDevice`).
 
 ---
 
@@ -174,7 +184,7 @@ All preferences persist under `HKCU\Software\BarVitals` (`ShowTemp`, `ShowDisk`,
 - **No `explorer.exe` injection** — Runs strictly out-of-process; cannot crash the Windows shell.
 - **No kernel drivers (`WinRing0` / `PawnIO`)** — Avoids vulnerable ring-0 drivers and anti-cheat conflicts.
 - **CPU temperature note:** Reads the ACPI Thermal Zone reported by your motherboard Embedded Controller (EC) via `pdh.dll` (zero admin). On systems that do not expose an ACPI Thermal Zone, the CPU temperature gracefully shows `--` while GPU temperature (via WDDM) and all other metrics continue operating normally.
-- **Windows 11 centered taskbar:** Designed for centered taskbar alignment. If taskbar icons grow into the left zone, BarVitals drops lower-priority tiles from right to left (`SSD` → `NET` → `TEMP`), and hides automatically if fewer than `154 DIP` remain.
+- **Taskbar alignment & multi-monitor:** In `Auto` position mode, BarVitals occupies the empty left space on centered Windows 11 taskbars and automatically falls back to the right space next to the system tray/clock on left-aligned taskbars (or when centered icons fill the left zone). Lower-priority tiles drop gracefully (`SSD` → `NET` → `TEMP`) if space narrows, hiding automatically if fewer than `154 DIP` remain. On multi-monitor setups, you can pin BarVitals to any display or follow the active window — and fullscreen hiding applies per monitor so secondary displays remain live while gaming on primary.
 
 ---
 

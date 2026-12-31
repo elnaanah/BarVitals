@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds (or copies a prebuilt) BarVitals v2.0 binary, installs it to %LOCALAPPDATA%\BarVitals,
+    Builds (or copies a prebuilt) BarVitals binary, installs it to %LOCALAPPDATA%\BarVitals,
     creates a Start Menu shortcut, enables Windows auto-start, and launches it.
 #>
 [CmdletBinding()]
@@ -31,6 +31,7 @@ $wsh = New-Object -ComObject WScript.Shell
 $lnk = $wsh.CreateShortcut($startMenu)
 $lnk.TargetPath = $targetExe
 $lnk.WorkingDirectory = $installDir
+$lnk.IconLocation = "$targetExe,0"
 $lnk.Description = "BarVitals - Native Windows 11 Taskbar System Monitor"
 $lnk.Save()
 
@@ -41,4 +42,4 @@ if (-not $NoAutoStart) {
 }
 
 Start-Process -FilePath $targetExe
-Write-Host "Installed and launched BarVitals v2.0 at $targetExe" -ForegroundColor Green
+Write-Host "Installed and launched BarVitals at $targetExe" -ForegroundColor Green

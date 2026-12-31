@@ -35,6 +35,8 @@ pub struct TooltipWindow {
     visible: bool,
     last_text: String,
     last_theme: bool,
+    last_scale: f32,
+    last_anchor_x: i32,
 }
 
 impl TooltipWindow {
@@ -93,6 +95,8 @@ impl TooltipWindow {
                 visible: false,
                 last_text: String::new(),
                 last_theme: false,
+                last_scale: 0.0,
+                last_anchor_x: i32::MIN,
             })
         }
     }
@@ -175,11 +179,18 @@ impl TooltipWindow {
             combined.push('\n');
         }
 
-        if self.visible && combined == self.last_text && self.last_theme == light_theme {
+        if self.visible
+            && combined == self.last_text
+            && self.last_theme == light_theme
+            && (self.last_scale - scale).abs() < 0.001
+            && self.last_anchor_x == anchor_x
+        {
             return;
         }
         self.last_text = combined;
         self.last_theme = light_theme;
+        self.last_scale = scale;
+        self.last_anchor_x = anchor_x;
 
         let s = if scale > 0.1 { scale } else { 1.0 };
         let pad_x = 12.0f32;

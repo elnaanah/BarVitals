@@ -23,10 +23,15 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Compute SHA256 checksum
+      - name: Verify embedded icon, version info, and compute SHA256
         shell: pwsh
         run: |
           $exe = "target\release\BarVitals.exe"
+          $vi = (Get-Item $exe).VersionInfo
+          if ($vi.ProductName -ne "BarVitals" -or -not $vi.FileVersion) {
+            throw "Missing embedded PE VersionInfo in $exe"
+          }
+          $vi | Format-List ProductName, ProductVersion, FileVersion, FileDescription, CompanyName, LegalCopyright
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
           "$hash  BarVitals.exe" | Set-Content -Path "target\release\BarVitals.exe.sha256" -Encoding Ascii
           Get-Item $exe | Select-Object Name, @{N='Size_KB';E={[math]::Round($_.Length/1KB,1)}}

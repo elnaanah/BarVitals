@@ -1,0 +1,33 @@
+{
+    "version": "2.1.0",
+    "description": "Ultra-lightweight native Windows 11 taskbar system monitor built in Rust + DirectWrite + Pure-Rust SDF",
+    "homepage": "https://github.com/elnaanah/BarVitals",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/elnaanah/BarVitals/releases/download/v2.1.0/BarVitals.exe",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    },
+    "bin": "BarVitals.exe",
+    "shortcuts": [
+        [
+            "BarVitals.exe",
+            "BarVitals"
+        ]
+    ],
+    "pre_uninstall": "Get-Process -Name 'BarVitals' -ErrorAction SilentlyContinue | Stop-Process -Force",
+    "checkver": {
+        "github": "https://github.com/elnaanah/BarVitals"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/elnaanah/BarVitals/releases/download/v$version/BarVitals.exe",
+                "hash": {
+                    "url": "$url.sha256"
+                }
+            }
+        }
+    }
+}

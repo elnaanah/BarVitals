@@ -15,6 +15,43 @@ use windows::Win32::System::Threading::CreateEventW;
 const APP_SUBKEY: &str = "Software\\BarVitals";
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const THEME_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+const EXPLORER_ADV_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum BarPosition {
+    Auto = 0,
+    Left = 1,
+    Right = 2,
+}
+
+impl BarPosition {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Left,
+            2 => Self::Right,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum MonitorMode {
+    Primary = 0,
+    FollowActive = 1,
+    Specific = 2,
+}
+
+impl MonitorMode {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::FollowActive,
+            2 => Self::Specific,
+            _ => Self::Primary,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppConfig {
@@ -25,6 +62,9 @@ pub struct AppConfig {
     pub auto_start: bool,
     pub light_theme: bool,
     pub arabic_ui: bool,
+    pub position: BarPosition,
+    pub monitor_mode: MonitorMode,
+    pub monitor_device: String,
     pub sys_drive_root: [u16; 4],  // e.g. "C:\\\0"
     pub sys_drive_label: [u16; 3], // e.g. "C:\0"
 }
@@ -47,6 +87,9 @@ impl AppConfig {
             auto_start: is_auto_start_enabled(),
             light_theme: read_light_theme(),
             arabic_ui,
+            position: BarPosition::from_u32(read_reg_dword(APP_SUBKEY, "Position", 0)),
+            monitor_mode: MonitorMode::from_u32(read_reg_dword(APP_SUBKEY, "MonitorMode", 0)),
+            monitor_device: read_reg_string(APP_SUBKEY, "MonitorDevice"),
             sys_drive_root,
             sys_drive_label,
         }
@@ -93,6 +136,11 @@ pub fn read_light_theme() -> bool {
     read_reg_dword(THEME_SUBKEY, "SystemUsesLightTheme", 1) != 0
 }
 
+/// Returns true when the user configured the Windows 11 taskbar alignment to Left (`TaskbarAl == 0`).
+pub fn read_taskbar_left_aligned() -> bool {
+    read_reg_dword(EXPLORER_ADV_SUBKEY, "TaskbarAl", 1) == 0
+}
+
 pub fn read_reg_dword(subkey: &str, name: &str, default_val: u32) -> u32 {
     let sub_w = to_wide(subkey);
     let name_w = to_wide(name);
@@ -129,7 +177,45 @@ pub fn read_reg_dword(subkey: &str, name: &str, default_val: u32) -> u32 {
     }
 }
 
-pub fn write_app_bool(name: &str, value: bool) {
+pub fn read_reg_string(subkey: &str, name: &str) -> String {
+    let sub_w = to_wide(subkey);
+    let name_w = to_wide(name);
+    let mut hkey = HKEY::default();
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub_w.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return String::new();
+        }
+        let mut buf = [0u16; 128];
+        let mut data_len: u32 = (buf.len() * 2) as u32;
+        let mut reg_type = REG_VALUE_TYPE::default();
+        let res = RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut data_len),
+        );
+        let _ = RegCloseKey(hkey);
+        if res.is_ok() && reg_type == REG_SZ && data_len >= 2 {
+            let units = (data_len as usize / 2).min(buf.len());
+            let end = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
+            String::from_utf16_lossy(&buf[..end])
+        } else {
+            String::new()
+        }
+    }
+}
+
+pub fn write_app_dword(name: &str, value: u32) {
     let sub_w = to_wide(APP_SUBKEY);
     let name_w = to_wide(name);
     let mut hkey = HKEY::default();
@@ -147,9 +233,39 @@ pub fn write_app_bool(name: &str, value: bool) {
         )
         .is_ok()
         {
-            let v: u32 = if value { 1 } else { 0 };
-            let bytes = v.to_le_bytes();
+            let bytes = value.to_le_bytes();
             let _ = RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), 0, REG_DWORD, Some(&bytes));
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
+pub fn write_app_bool(name: &str, value: bool) {
+    write_app_dword(name, if value { 1 } else { 0 });
+}
+
+pub fn write_app_string(name: &str, value: &str) {
+    let sub_w = to_wide(APP_SUBKEY);
+    let name_w = to_wide(name);
+    let val_w = to_wide(value);
+    let mut hkey = HKEY::default();
+    unsafe {
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub_w.as_ptr()),
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .is_ok()
+        {
+            let bytes =
+                std::slice::from_raw_parts(val_w.as_ptr() as *const u8, val_w.len() * 2);
+            let _ = RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), 0, REG_SZ, Some(bytes));
             let _ = RegCloseKey(hkey);
         }
     }

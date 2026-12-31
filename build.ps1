@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Compiles BarVitals v2.0 (Rust + DirectWrite + Pure-Rust SDF) into a standalone native x64 executable.
+    Compiles BarVitals (Rust + DirectWrite + Pure-Rust SDF) into a standalone native x64 executable.
 #>
 [CmdletBinding()]
 param(
@@ -40,4 +40,4 @@ $outExe = Join-Path $OutDir "BarVitals.exe"
 Copy-Item $builtExe $outExe -Force
 
 $sizeKb = [math]::Round((Get-Item $outExe).Length / 1KB, 1)
-Write-Host "Built BarVitals v2.0 -> $outExe ($sizeKb KB)" -ForegroundColor Green
+Write-Host "Built BarVitals -> $outExe ($sizeKb KB)" -ForegroundColor Green
