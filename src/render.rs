@@ -8,6 +8,7 @@ use windows::Win32::Graphics::DirectWrite::{
 
 use crate::canvas::{Canvas, Rgba, TextEngine};
 use crate::config::to_wide;
+use crate::gpu::GpuState;
 use crate::telemetry::{format_rate_into, Metrics};
 use crate::thermal::ThermalState;
 
@@ -18,6 +19,7 @@ pub enum TileKind {
     Temp = 2,
     Net = 3,
     Disk = 4,
+    Gpu = 5,
 }
 
 #[derive(Clone, Copy)]
@@ -40,6 +42,7 @@ impl Default for ActiveTile {
 pub struct RenderState<'a> {
     pub metrics: &'a Metrics,
     pub thermal: ThermalState,
+    pub gpu: GpuState,
     pub tiles: &'a [ActiveTile],
     pub hovered_tile: i32,
     pub pressed_tile: i32,
@@ -70,6 +73,7 @@ pub struct BarRenderer {
     s_ram: String,
     s_cput: String,
     s_gput: String,
+    s_gpu: String,
     s_down: String,
     s_up: String,
     s_disk: String,
@@ -131,6 +135,7 @@ impl BarRenderer {
             s_ram: String::with_capacity(8),
             s_cput: String::with_capacity(8),
             s_gput: String::with_capacity(8),
+            s_gpu: String::with_capacity(8),
             s_down: String::with_capacity(16),
             s_up: String::with_capacity(16),
             s_disk: String::with_capacity(16),
@@ -151,6 +156,17 @@ impl BarRenderer {
         let _ = write!(self.s_cpu, "{:.0}%", st.metrics.cpu_pct);
         self.s_ram.clear();
         let _ = write!(self.s_ram, "{:.0}%", st.metrics.ram_pct);
+
+        self.s_gpu.clear();
+        if st.tiles.iter().any(|t| t.kind == TileKind::Gpu) {
+            if st.gpu.sleeping {
+                self.s_gpu.push('\u{2014}');
+            } else if st.gpu.valid {
+                let _ = write!(self.s_gpu, "{:.0}%", st.gpu.pct);
+            } else {
+                self.s_gpu.push_str("--");
+            }
+        }
 
         self.s_cput.clear();
         self.s_gput.clear();
@@ -193,6 +209,8 @@ impl BarRenderer {
         fnv_str(&mut h, &self.s_ram);
         fnv_str(&mut h, &self.s_cput);
         fnv_str(&mut h, &self.s_gput);
+        fnv_str(&mut h, &self.s_gpu);
+        fnv_u32(&mut h, st.gpu.pct as u32);
         fnv_str(&mut h, &self.s_down);
         fnv_str(&mut h, &self.s_up);
         fnv_str(&mut h, &self.s_disk);
@@ -328,6 +346,11 @@ impl BarRenderer {
         } else {
             Rgba::new(255, 96, 205, 255)
         };
+        let c_gpu = if light {
+            Rgba::new(235, 170, 46, 140)
+        } else {
+            Rgba::new(255, 236, 130, 214)
+        };
         let c_disk = if light {
             Rgba::new(235, 91, 95, 199)
         } else {
@@ -366,6 +389,25 @@ impl BarRenderer {
                         "RAM",
                         &self.s_ram,
                         st.metrics.ram_pct,
+                        accent,
+                        c_track,
+                        c_muted,
+                        c_ink,
+                    );
+                }
+                TileKind::Gpu => {
+                    let pct = if st.gpu.valid && !st.gpu.sleeping { st.gpu.pct } else { 0.0 };
+                    let accent = accent_for_usage(pct, c_gpu, light);
+                    draw_ring_tile(
+                        &mut self.canvas,
+                        &mut self.text,
+                        &self.f_lbl,
+                        &self.f_val,
+                        tile.x + 7.0,
+                        dip_h,
+                        "GPU",
+                        &self.s_gpu,
+                        pct,
                         accent,
                         c_track,
                         c_muted,

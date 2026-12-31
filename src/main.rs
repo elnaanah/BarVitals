@@ -5,6 +5,7 @@ mod config;
 mod render;
 mod taskbar;
 mod telemetry;
+mod gpu;
 mod thermal;
 mod tooltip;
 
@@ -65,9 +66,10 @@ use taskbar::{
     resolve_placement, select_target_taskbar, shell_open, show_context_menu, MenuResult,
     CMD_AUTOSTART, CMD_COMPACT, CMD_EXIT, CMD_GLASS, CMD_MON_FOLLOW, CMD_MON_PRIMARY,
     CMD_MON_SPECIFIC_BASE, CMD_NETWORK, CMD_POS_AUTO, CMD_POS_LEFT, CMD_POS_RIGHT, CMD_RESMON,
-    CMD_SHOW_DISK, CMD_SHOW_TEMP, CMD_SNOOZE, CMD_STORAGE, CMD_TASKMGR,
+    CMD_SHOW_DISK, CMD_SHOW_GPU, CMD_SHOW_TEMP, CMD_SNOOZE, CMD_STORAGE, CMD_TASKMGR,
 };
 use telemetry::{NetWatcher, Telemetry};
+use gpu::GpuMonitor;
 use thermal::ThermalMonitor;
 use tooltip::TooltipWindow;
 
@@ -114,6 +116,7 @@ struct AppState {
     cfg: AppConfig,
     telemetry: Telemetry,
     thermal: ThermalMonitor,
+    gpu: GpuMonitor,
     renderer: BarRenderer,
     tooltip: TooltipWindow,
 
@@ -121,7 +124,7 @@ struct AppState {
     cached_start: HWND,
     cached_screen: RECT,
 
-    tiles: [ActiveTile; 5],
+    tiles: [ActiveTile; 6],
     tile_count: usize,
     total_dip_w: i32,
 
@@ -261,6 +264,13 @@ impl AppState {
         self.visible = false;
     }
 
+    /// Re-detect GPUs (display change / resume) and rebind the discrete-GPU usage monitor.
+    fn rediscover_gpus(&mut self) {
+        self.thermal.rediscover_gpu();
+        self.gpu.set_adapter(self.thermal.discrete_gpu());
+        self.cfg.dgpu_present = self.gpu.is_present();
+    }
+
     fn hit_test(&self, px_x: i32) -> i32 {
         let s = if self.scale > 0.1 { self.scale } else { 1.0 };
         let dip_x = (px_x as f32) / s;
@@ -280,6 +290,7 @@ impl AppState {
         let st = RenderState {
             metrics: &self.telemetry.metrics,
             thermal: self.thermal.state,
+            gpu: self.gpu.state,
             tiles: &self.tiles[..self.tile_count],
             hovered_tile: self.hovered_tile,
             pressed_tile: self.pressed_tile,
@@ -342,7 +353,7 @@ impl AppState {
         let has_temp_sensor = self.thermal.state.cpu_valid || self.thermal.state.gpu_found;
 
         let (cnt, tot_dip) =
-            compute_layout(room_dip, &self.cfg, has_temp_sensor, &mut self.tiles);
+            compute_layout(room_dip, &self.cfg, has_temp_sensor, self.gpu.is_present(), &mut self.tiles);
         self.tile_count = cnt;
         self.total_dip_w = tot_dip;
 
@@ -442,6 +453,8 @@ impl AppState {
                     &mut self.renderer.text,
                     &self.telemetry.metrics,
                     self.thermal.state,
+                    self.gpu.state,
+                    &self.gpu.name,
                     self.cfg.light_theme,
                     self.scale,
                     anchor_x,
@@ -482,9 +495,22 @@ impl AppState {
 
         self.telemetry.sample_core();
 
-        let need_temp = self.cfg.show_temp || self.hovered_tile >= 0;
+        let need_temp = (self.cfg.show_temp && !self.cfg.compact) || self.hovered_tile >= 0;
         if need_temp && (self.sample_ticks % 2 == 0) {
             self.thermal.sample();
+        }
+
+        // Discrete GPU: one kernel call per 3D engine node (~0.3 ms), only while the tile
+        // is actually shown (not hidden and not in Compact Mode) or a tooltip is open,
+        // and never while the dGPU is in D3 (zero wake-ups).
+        if self.gpu.is_present() {
+            let need_gpu = (self.cfg.show_gpu && !self.cfg.compact) || self.hovered_tile >= 0;
+            if need_gpu {
+                let awake = self.thermal.is_gpu_awake_d0();
+                self.gpu.sample(awake, self.hovered_tile >= 0);
+            } else {
+                self.gpu.reset();
+            }
         }
 
         self.place_and_render(false);
@@ -517,6 +543,12 @@ impl AppState {
             if t >= 0 {
                 if entering {
                     self.hover_since = Some(Instant::now());
+                    // If the GPU tile isn't actively polled, take a baseline sample now so
+                    // the hover card already has a valid % + VRAM figure when it opens 400 ms later.
+                    if self.gpu.is_present() && (!self.cfg.show_gpu || self.cfg.compact) {
+                        let awake = self.thermal.is_gpu_awake_d0();
+                        self.gpu.sample(awake, true);
+                    }
                     // Wake fast after 400ms to display tooltip smoothly, then 1s hover cadence
                     self.set_timer_interval(400, HOVER_INTERVAL_MS);
                 } else if self.tooltip.is_visible() {
@@ -556,6 +588,17 @@ impl AppState {
                 write_app_bool("ShowTemp", self.cfg.show_temp);
                 if self.cfg.show_temp {
                     self.thermal.sample();
+                }
+                self.place_and_render(true);
+            }
+            CMD_SHOW_GPU => {
+                self.cfg.show_gpu = !self.cfg.show_gpu;
+                write_app_bool("ShowGpu", self.cfg.show_gpu);
+                if self.cfg.show_gpu && self.gpu.is_present() {
+                    let awake = self.thermal.is_gpu_awake_d0();
+                    self.gpu.sample(awake, false);
+                    // Take the second sample quickly so the tile shows a value right away.
+                    self.set_timer_interval(700, IDLE_INTERVAL_MS);
                 }
                 self.place_and_render(true);
             }
@@ -863,7 +906,7 @@ unsafe extern "system" fn host_wnd_proc(
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 app.cached_start = HWND::default();
                 app.cached_screen = RECT::default();
-                app.thermal.rediscover_gpu();
+                app.rediscover_gpus();
                 app.place_and_render(true);
                 true
             }
@@ -882,6 +925,7 @@ unsafe extern "system" fn host_wnd_proc(
                 } else if reason == WTS_SESSION_UNLOCK || reason == WTS_CONSOLE_CONNECT {
                     app.paused_for_session = false;
                     app.telemetry.reset_net_baseline();
+                    app.gpu.reset();
                     app.set_timer_interval(250, IDLE_INTERVAL_MS);
                 }
                 true
@@ -896,7 +940,7 @@ unsafe extern "system" fn host_wnd_proc(
                     app.paused_for_session = false;
                     app.telemetry.net_dirty = true;
                     app.telemetry.reset_net_baseline();
-                    app.thermal.rediscover_gpu();
+                    app.rediscover_gpus();
                     app.set_timer_interval(500, IDLE_INTERVAL_MS);
                 }
                 true
@@ -1072,9 +1116,17 @@ fn main() {
         let cfg = AppConfig::load();
         let mut telemetry = Telemetry::new();
         let mut thermal = ThermalMonitor::new();
+        let mut gpu = GpuMonitor::new();
+        gpu.set_adapter(thermal.discrete_gpu());
+        let mut cfg = cfg;
+        cfg.dgpu_present = gpu.is_present();
         telemetry.refresh_disks(cfg.sys_drive_letter());
         telemetry.sample_core();
         thermal.sample();
+        if cfg.show_gpu && gpu.is_present() {
+            let awake = thermal.is_gpu_awake_d0();
+            gpu.sample(awake, false);
+        }
 
         let mut app = Box::new(AppState {
             hinst,
@@ -1085,12 +1137,13 @@ fn main() {
             cfg,
             telemetry,
             thermal,
+            gpu,
             renderer,
             tooltip,
             bound_tray: HWND::default(),
             cached_start: HWND::default(),
             cached_screen: RECT::default(),
-            tiles: [ActiveTile::default(); 5],
+            tiles: [ActiveTile::default(); 6],
             tile_count: 0,
             total_dip_w: 0,
             scale: 1.0,

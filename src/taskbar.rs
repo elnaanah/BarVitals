@@ -23,6 +23,7 @@ pub const CMD_NETWORK: u32 = 1003;
 pub const CMD_STORAGE: u32 = 1004;
 pub const CMD_SHOW_TEMP: u32 = 1005;
 pub const CMD_SHOW_DISK: u32 = 1006;
+pub const CMD_SHOW_GPU: u32 = 1090;
 pub const CMD_COMPACT: u32 = 1007;
 pub const CMD_GLASS: u32 = 1008;
 pub const CMD_AUTOSTART: u32 = 1009;
@@ -472,7 +473,7 @@ pub fn resolve_placement(
     }
 }
 
-fn push_tile(out: &mut [ActiveTile; 5], count: &mut usize, x: &mut f32, kind: TileKind, w: f32) {
+fn push_tile(out: &mut [ActiveTile; 6], count: &mut usize, x: &mut f32, kind: TileKind, w: f32) {
     if *count > 0 {
         *x += 2.0;
     }
@@ -485,7 +486,8 @@ pub fn compute_layout(
     room_dip: i32,
     cfg: &AppConfig,
     has_temp_sensor: bool,
-    out: &mut [ActiveTile; 5],
+    has_dgpu: bool,
+    out: &mut [ActiveTile; 6],
 ) -> (usize, i32) {
     if room_dip < 154 {
         return (0, 0);
@@ -499,6 +501,9 @@ pub fn compute_layout(
 
     if !cfg.compact {
         let room = room_dip as f32;
+        if cfg.show_gpu && has_dgpu && (x + 2.0 + 76.0) <= room {
+            push_tile(out, &mut count, &mut x, TileKind::Gpu, 76.0);
+        }
         if cfg.show_temp && has_temp_sensor && (x + 2.0 + 84.0) <= room {
             push_tile(out, &mut count, &mut x, TileKind::Temp, 84.0);
         }
@@ -580,6 +585,18 @@ pub fn show_context_menu(hwnd: HWND, pt: POINT, cfg: &AppConfig) -> MenuResult {
             },
             Some(cfg.show_temp),
         );
+        if cfg.dgpu_present {
+            add(
+                hmenu,
+                CMD_SHOW_GPU,
+                if ar {
+                    "عرض استهلاك كرت الشاشة المنفصل (GPU)"
+                } else {
+                    "Show Discrete GPU Usage"
+                },
+                Some(cfg.show_gpu),
+            );
+        }
         let disk_txt = if ar {
             format!("عرض مساحة القرص {}", drv)
         } else {
@@ -746,7 +763,7 @@ pub fn show_context_menu(hwnd: HWND, pt: POINT, cfg: &AppConfig) -> MenuResult {
 
 pub fn handle_tile_click(kind: TileKind) {
     match kind {
-        TileKind::Cpu | TileKind::Ram | TileKind::Temp => shell_open("taskmgr.exe", None),
+        TileKind::Cpu | TileKind::Ram | TileKind::Temp | TileKind::Gpu => shell_open("taskmgr.exe", None),
         TileKind::Net => shell_open("ms-settings:network-status", None),
         TileKind::Disk => {
             shell_open("explorer.exe", Some("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"))

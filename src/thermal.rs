@@ -132,6 +132,8 @@ pub struct ThermalMonitor {
 
     d3d: Option<D3dKmtApi>,
     gpu_found: bool,
+    gpu_discrete: bool,
+    gpu_name: String,
     gpu_luid: LUID,
     gpu_dev_inst: u32,
     gpu_has_power_node: bool,
@@ -148,6 +150,8 @@ impl ThermalMonitor {
             pdh_high_precision: false,
             d3d: D3dKmtApi::load(),
             gpu_found: false,
+            gpu_discrete: false,
+            gpu_name: String::new(),
             gpu_luid: LUID::default(),
             gpu_dev_inst: 0,
             gpu_has_power_node: false,
@@ -233,6 +237,8 @@ impl ThermalMonitor {
 
     pub fn rediscover_gpu(&mut self) {
         self.gpu_found = false;
+        self.gpu_discrete = false;
+        self.gpu_name.clear();
         self.gpu_has_power_node = false;
         self.gpu_dev_inst = 0;
         self.state.gpu_found = false;
@@ -283,12 +289,16 @@ impl ThermalMonitor {
                 let name_upper = name.to_ascii_uppercase();
                 let is_discrete = name_upper.contains("NVIDIA")
                     || name_upper.contains("RADEON RX")
-                    || name_upper.contains("ARC");
+                    || name_upper.contains("RADEON(TM) RX")
+                    || name_upper.contains("RADEON PRO")
+                    || name_upper.contains(" ARC")
+                    || name_upper.contains("ARC(");
 
                 if is_discrete && !self.gpu_found {
                     self.gpu_luid = info.adapter_luid;
                     chosen_name = name;
                     self.gpu_found = true;
+                    self.gpu_discrete = true;
                 } else if !has_fallback
                     && !name.is_empty()
                     && !name_upper.contains("BASIC RENDER")
@@ -321,6 +331,7 @@ impl ThermalMonitor {
             }
 
             self.state.gpu_found = self.gpu_found;
+            self.gpu_name = chosen_name.clone();
 
             if self.gpu_found {
                 let u = chosen_name.to_ascii_uppercase();
@@ -382,7 +393,16 @@ impl ThermalMonitor {
         }
     }
 
-    fn is_gpu_awake_d0(&mut self) -> bool {
+    /// The discrete GPU (NVIDIA / Radeon RX / Arc) if one is present; never an iGPU fallback.
+    pub fn discrete_gpu(&self) -> Option<(LUID, String)> {
+        if self.gpu_found && self.gpu_discrete {
+            Some((self.gpu_luid, self.gpu_name.clone()))
+        } else {
+            None
+        }
+    }
+
+    pub fn is_gpu_awake_d0(&mut self) -> bool {
         if !self.gpu_has_power_node {
             return true;
         }

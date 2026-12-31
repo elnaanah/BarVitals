@@ -56,6 +56,9 @@ impl MonitorMode {
 #[derive(Clone)]
 pub struct AppConfig {
     pub show_temp: bool,
+    pub show_gpu: bool,
+    /// Runtime only (not persisted): a discrete GPU was detected, so the GPU option is meaningful.
+    pub dgpu_present: bool,
     pub show_disk: bool,
     pub compact: bool,
     pub glass_pill: bool,
@@ -81,6 +84,8 @@ impl AppConfig {
 
         Self {
             show_temp: read_reg_dword(APP_SUBKEY, "ShowTemp", 1) != 0,
+            show_gpu: read_reg_dword(APP_SUBKEY, "ShowGpu", 1) != 0,
+            dgpu_present: false,
             show_disk: read_reg_dword(APP_SUBKEY, "ShowDisk", 1) != 0,
             compact: read_reg_dword(APP_SUBKEY, "Compact", 0) != 0,
             glass_pill: read_reg_dword(APP_SUBKEY, "GlassPill", 0) != 0,

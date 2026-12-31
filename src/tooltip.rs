@@ -20,6 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::canvas::{Canvas, Rgba, TextEngine};
 use crate::config::to_wide;
 use crate::telemetry::{format_bytes_into, uptime_string, Metrics};
+use crate::gpu::GpuState;
 use crate::thermal::ThermalState;
 
 const TIP_CLASS: &str = "BarVitalsTipWnd";
@@ -146,13 +147,15 @@ impl TooltipWindow {
         text: &mut TextEngine,
         metrics: &Metrics,
         thermal: ThermalState,
+        gpu: GpuState,
+        gpu_name: &str,
         light_theme: bool,
         scale: f32,
         anchor_x: i32,
         bar_top: i32,
         screen: &RECT,
     ) {
-        let mut rows: Vec<(&'static str, String)> = Vec::with_capacity(4);
+        let mut rows: Vec<(&'static str, String)> = Vec::with_capacity(5);
 
         let free_gb = (metrics.ram_total_gb - metrics.ram_used_gb).max(0.0);
         rows.push((
@@ -162,6 +165,30 @@ impl TooltipWindow {
                 metrics.ram_used_gb, metrics.ram_total_gb, free_gb
             ),
         ));
+
+        if gpu.present && !gpu_name.is_empty() {
+            let mut g = String::with_capacity(72);
+            g.push_str(gpu_name);
+            if gpu.sleeping {
+                g.push_str("  \u{2022}  Sleeping (D3)");
+            } else {
+                if gpu.valid {
+                    let _ = write!(g, "  \u{2022}  {:.0}%", gpu.pct);
+                }
+                if gpu.vram_valid {
+                    let _ = write!(
+                        g,
+                        "  \u{2022}  VRAM {:.1} / {:.1} GB",
+                        gpu.vram_used as f64 / 1_073_741_824.0,
+                        gpu.vram_total as f64 / 1_073_741_824.0
+                    );
+                }
+                if thermal.gpu_valid {
+                    let _ = write!(g, "  \u{2022}  {:.0}\u{00B0}C", thermal.gpu_c.round());
+                }
+            }
+            rows.push(("GPU", g));
+        }
 
         if !metrics.top_apps.is_empty() {
             rows.push(("Top", metrics.top_apps.clone()));
@@ -191,9 +218,6 @@ impl TooltipWindow {
         uptime_string(&mut sess);
         if metrics.vpn_active {
             sess.push_str("  \u{2022}  VPN");
-        }
-        if thermal.gpu_found && thermal.gpu_sleeping {
-            sess.push_str("  \u{2022}  GPU Sleep");
         }
         rows.push(("Session", sess));
 

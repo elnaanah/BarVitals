@@ -15,6 +15,7 @@
 - **Live System Telemetry at ~0% Idle CPU:**
   - **CPU & RAM** — Circular progress rings (`GetSystemTimes` + `GlobalMemoryStatusEx`) with automatic amber/red usage warning thresholds.
   - **CPU & GPU Temperatures** — Native `pdh.dll` ACPI Thermal Zone + official WDDM `D3DKMTQueryAdapterInfo` (`KMTQAITYPE_ADAPTERPERFDATA`) — **zero UAC, zero WMI, zero third-party drivers**.
+  - **Discrete GPU Usage Tile (toggleable)** — A dedicated `GPU` ring tile shows the 3D engine usage of your discrete NVIDIA / Radeon RX / Arc GPU (same figure as Task Manager) plus live `VRAM` and temperature on hover. Powered by WDDM `D3DKMTQueryStatistics` (queries only the DXGK 3D engine node(s), ~0.3 ms/sample — no PDH wildcard scans, no extra threads, no extra DLLs). Show/hide it from the right-click menu (`Show Discrete GPU Usage`); the option appears only when a discrete GPU exists, and polling stops completely when hidden or in Compact Mode.
   - **Zero dGPU Wake Guarantee** — Checks PCI power state via `cfgmgr32.dll` (`DEVPKEY_Device_PowerData`) before every GPU poll; skips `D3DKMT` whenever the discrete GPU is in `D3` sleep (displays `—`).
   - **Physical-Only Network Throughput** — Zero-allocation `iphlpapi.dll` (`GetIfTable2` + `GetIfEntry2`) filtering out VPN tunnels (`ProtonVPN`, `WireGuard`, `Tailscale`, `OpenVPN`) and virtual adapters (`WSL vEthernet`, `Hyper-V`, `Loopback`) so speeds reflect true physical Wi-Fi / Ethernet traffic.
   - **System Drive Ring** — Automatically detects the Windows system drive (`C:`, etc.) and displays free capacity & usage ring.
@@ -77,7 +78,7 @@ flowchart TB
     end
 
     subgraph Shell["Taskbar Integration (src/taskbar.rs)"]
-        Owner["GWLP_HWNDPARENT → Shell_TrayWnd\nAdaptive 5-Tile Layout\nNative Popup Menu (AR RTL / EN LTR)"]
+        Owner["GWLP_HWNDPARENT → Shell_TrayWnd\nAdaptive 6-Tile Layout\nNative Popup Menu (AR RTL / EN LTR)"]
     end
 
     Wait --> Core
@@ -96,11 +97,12 @@ flowchart TB
 |---|---|
 | `src/main.rs` | Single-instance guard, EcoQoS, Per-Monitor V2 DPI, coalesced waitable timer, `MsgWaitForMultipleObjectsEx` event loop, session/power/fullscreen hooks |
 | `src/canvas.rs` | Persistent 32bpp top-down `CreateDIBSection`, pure-Rust sub-pixel SDF vector primitives, and `IDWriteTextRenderer` (`CreateGlyphRunAnalysis` 3× supersampled DirectWrite glyphs) |
-| `src/render.rs` | Taskbar tile renderer (`CPU`, `RAM`, `TEMP`, `NET`, `SSD`), zero-allocation scratch formatting, and FNV-1a dirty-frame skipping |
-| `src/tooltip.rs` | Custom rounded Fluent layered popup window (`RAM`, `Top`, `Disks`, `Session`) in English LTR |
+| `src/render.rs` | Taskbar tile renderer (`CPU`, `RAM`, `GPU`, `TEMP`, `NET`, `SSD`), zero-allocation scratch formatting, and FNV-1a dirty-frame skipping |
+| `src/tooltip.rs` | Custom rounded Fluent layered popup window (`RAM`, `GPU`, `Top`, `Disks`, `Session`) in English LTR |
 | `src/telemetry.rs` | Native CPU, RAM, physical-only network (`GetIfTable2`/`GetIfEntry2` + `NotifyIpInterfaceChange`), fixed drives, and `NtQuerySystemInformation` Top-3 RAM apps |
+| `src/gpu.rs` | Discrete-GPU 3D-engine utilisation + dedicated VRAM via `D3DKMTQueryStatistics`, single reusable query buffer, QPC delta timing, D0-gated |
 | `src/thermal.rs` | Persistent `pdh.dll` CPU thermal zone + `cfgmgr32.dll` `D0/D3` power guard + dynamic `gdi32.dll` WDDM `D3DKMT` GPU temperature |
-| `src/taskbar.rs` | Multi-monitor taskbar enumeration (`Shell_TrayWnd` + `Shell_SecondaryTrayWnd`), centered & left-aligned taskbar zone resolution, per-monitor fullscreen detection, dynamic 5-tile priority layout, and native localized context menu |
+| `src/taskbar.rs` | Multi-monitor taskbar enumeration (`Shell_TrayWnd` + `Shell_SecondaryTrayWnd`), centered & left-aligned taskbar zone resolution, per-monitor fullscreen detection, dynamic 6-tile priority layout, and native localized context menu |
 | `src/config.rs` | Per-user Registry preferences (`HKCU\Software\BarVitals`), AutoStart (`Run` key), theme watcher (`RegNotifyChangeKeyValue`), taskbar alignment & system drive detection |
 | `build.rs` | Zero-dependency pure-Rust Windows resource compiler embedding `BarVitals.ico`, `VS_VERSION_INFO`, and Windows 11 `PerMonitorV2` manifest into both MSVC (`.res`) and GNU (`.o`) builds |
 
@@ -115,6 +117,7 @@ flowchart TB
 | **Top Memory Apps** | `NtQuerySystemInformation(SystemProcessInformation)` | `ntdll.dll` | Single-syscall process enumeration with reusable byte buffer (on hover only) |
 | **CPU Temperature** | `PdhOpenQueryW`, `PdhExpandWildCardPathW`, `PdhCollectQueryData` | `pdh.dll` | Persistent ACPI Thermal Zone sensor (zero admin, zero drivers) |
 | **GPU Power Guard** | `CM_Get_Device_ID_ListW`, `CM_Get_DevNode_PropertyW` | `cfgmgr32.dll` | Pure kernel read of `DEVPKEY_Device_PowerData` (`D0` vs `D3`) |
+| **GPU Usage & VRAM** | `D3DKMTQueryStatistics` (`ADAPTER`, `NODE`, `SEGMENT`) | `gdi32.dll` | Scheduler `RunningTime` deltas per engine node; dedicated (non-aperture) segment residency for VRAM |
 | **GPU Temperature** | `D3DKMTEnumAdapters2`, `D3DKMTOpenAdapterFromLuid`, `D3DKMTQueryAdapterInfo` | `gdi32.dll` | Official WDDM `KMTQAITYPE_ADAPTERPERFDATA (62)` (~24 µs/read) |
 | **Network Traffic** | `GetIfTable2`, `GetIfEntry2`, `NotifyIpInterfaceChange` | `iphlpapi.dll` | Physical-only interface counters + event-driven NIC refresh |
 | **Efficiency Mode** | `SetProcessInformation(ProcessPowerThrottling)`, `SetPriorityClass` | `kernel32.dll` | Windows 11 EcoQoS scheduling on E-cores |
@@ -173,9 +176,9 @@ Cleanly stops `BarVitals`, removes `%LOCALAPPDATA%\BarVitals`, deletes the Start
 | **Left-click `SSD`** | Opens This PC in File Explorer |
 | **Middle-click anywhere** | Opens Resource Monitor (`resmon.exe`) |
 | **Hover over any tile** | Shows Fluent English LTR diagnostic card (`RAM`, `Top`, `Disks`, `Session`) |
-| **Right-click anywhere** | Opens settings menu (Temperatures, System Drive, Compact Mode, Glass Pill, Taskbar Position: Auto/Left/Right, Display: Primary/Follow Active/Specific Monitor, Auto-Start, Snooze 1m, Exit) |
+| **Right-click anywhere** | Opens settings menu (Temperatures, Discrete GPU Usage, System Drive, Compact Mode, Glass Pill, Taskbar Position: Auto/Left/Right, Display: Primary/Follow Active/Specific Monitor, Auto-Start, Snooze 1m, Exit) |
 
-All preferences persist under `HKCU\Software\BarVitals` (`ShowTemp`, `ShowDisk`, `Compact`, `GlassPill`, `Position`, `MonitorMode`, `MonitorDevice`).
+All preferences persist under `HKCU\Software\BarVitals` (`ShowTemp`, `ShowGpu`, `ShowDisk`, `Compact`, `GlassPill`, `Position`, `MonitorMode`, `MonitorDevice`).
 
 ---
 
@@ -184,7 +187,7 @@ All preferences persist under `HKCU\Software\BarVitals` (`ShowTemp`, `ShowDisk`,
 - **No `explorer.exe` injection** — Runs strictly out-of-process; cannot crash the Windows shell.
 - **No kernel drivers (`WinRing0` / `PawnIO`)** — Avoids vulnerable ring-0 drivers and anti-cheat conflicts.
 - **CPU temperature note:** Reads the ACPI Thermal Zone reported by your motherboard Embedded Controller (EC) via `pdh.dll` (zero admin). On systems that do not expose an ACPI Thermal Zone, the CPU temperature gracefully shows `--` while GPU temperature (via WDDM) and all other metrics continue operating normally.
-- **Taskbar alignment & multi-monitor:** In `Auto` position mode, BarVitals occupies the empty left space on centered Windows 11 taskbars and automatically falls back to the right space next to the system tray/clock on left-aligned taskbars (or when centered icons fill the left zone). Lower-priority tiles drop gracefully (`SSD` → `NET` → `TEMP`) if space narrows, hiding automatically if fewer than `154 DIP` remain. On multi-monitor setups, you can pin BarVitals to any display or follow the active window — and fullscreen hiding applies per monitor so secondary displays remain live while gaming on primary.
+- **Taskbar alignment & multi-monitor:** In `Auto` position mode, BarVitals occupies the empty left space on centered Windows 11 taskbars and automatically falls back to the right space next to the system tray/clock on left-aligned taskbars (or when centered icons fill the left zone). Lower-priority tiles drop gracefully (`SSD` → `NET` → `TEMP` → `GPU`) if space narrows, hiding automatically if fewer than `154 DIP` remain. On multi-monitor setups, you can pin BarVitals to any display or follow the active window — and fullscreen hiding applies per monitor so secondary displays remain live while gaming on primary.
 
 ---
 
