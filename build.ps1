@@ -1,43 +1,43 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Builds BarVitals.exe using the built-in Windows .NET Framework 4.x C# compiler (zero SDK required).
+    Compiles BarVitals v2.0 (Rust + DirectWrite + Pure-Rust SDF) into a standalone native x64 executable.
 #>
 [CmdletBinding()]
 param(
-    [string]$OutDir = $PSScriptRoot,
-    [switch]$Run
+    [string]$OutDir = (Join-Path $PSScriptRoot "dist")
 )
 
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = "Stop"
 
-$csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-if (-not (Test-Path $csc)) {
-    $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
-}
-if (-not (Test-Path $csc)) {
-    throw 'Could not locate .NET Framework 4.x csc.exe on this machine.'
-}
-
-$src = Join-Path $PSScriptRoot 'src\BarVitals.cs'
-if (-not (Test-Path $src)) {
-    throw "Source file not found: $src"
+$cargo = Get-Command cargo -ErrorAction SilentlyContinue
+if (-not $cargo) {
+    $fallback = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
+    if (Test-Path $fallback) {
+        $env:Path = "$(Join-Path $env:USERPROFILE '.cargo\bin');$env:Path"
+        $cargo = Get-Command cargo -ErrorAction Stop
+    } else {
+        throw "Rust toolchain (cargo) was not found. Install Rust from https://rustup.rs/ or download a prebuilt BarVitals.exe from GitHub Releases."
+    }
 }
 
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-$outExe = Join-Path $OutDir 'BarVitals.exe'
-
-Get-Process -Name BarVitals -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 200
-
-& $csc /nologo /target:winexe /optimize+ /codepage:65001 /out:$outExe $src
-if ($LASTEXITCODE -ne 0) {
-    throw "Compilation failed with exit code $LASTEXITCODE."
+Push-Location $PSScriptRoot
+try {
+    & cargo build --release
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build --release failed with exit code $LASTEXITCODE"
+    }
+} finally {
+    Pop-Location
 }
 
-Write-Host "Built: $outExe" -ForegroundColor Green
-
-if ($Run) {
-    Start-Process $outExe
-    Write-Host 'Launched BarVitals.' -ForegroundColor Cyan
+$builtExe = Join-Path $PSScriptRoot "target\release\BarVitals.exe"
+if (-not (Test-Path $builtExe)) {
+    throw "Expected binary not found at $builtExe"
 }
+
+New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+$outExe = Join-Path $OutDir "BarVitals.exe"
+Copy-Item $builtExe $outExe -Force
+
+$sizeKb = [math]::Round((Get-Item $outExe).Length / 1KB, 1)
+Write-Host "Built BarVitals v2.0 -> $outExe ($sizeKb KB)" -ForegroundColor Green

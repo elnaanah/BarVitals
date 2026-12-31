@@ -1,13 +1,11 @@
-# Compiled binaries & debug symbols
-*.exe
-*.dll
+# Rust build artifacts
+/target/
+**/*.rs.bk
 *.pdb
-*.tmp
 
-# Build / IDE folders
-bin/
-obj/
-.vs/
-.vscode/
-*.user
-*.suo
+# Local binaries & logs
+*.exe
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
