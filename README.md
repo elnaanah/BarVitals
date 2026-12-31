@@ -4,7 +4,7 @@
 
 ![BarVitals running natively on the Windows 11 taskbar](assets/preview.png)
 
-**BarVitals v2.1** is engineered from the ground up in **Rust + Win32 + DirectWrite + Pure-Rust Sub-Pixel SDF** to look, feel, and behave like a built-in Windows 11 shell component — without `explorer.exe` DLL injection, without `.NET`/WebView/Electron runtimes, without `Direct2D`/`D3D10Warp` thread pools, without kernel drivers (`WinRing0`/`PawnIO`), without administrator privileges, and without ever waking a sleeping discrete laptop GPU.
+**BarVitals v2.2** is engineered from the ground up in **Rust + Win32 + DirectWrite + Pure-Rust Sub-Pixel SDF** to look, feel, and behave like a built-in Windows 11 shell component — without `explorer.exe` DLL injection, without `.NET`/WebView/Electron runtimes, without `Direct2D`/`D3D10Warp` thread pools, without kernel drivers (`WinRing0`/`PawnIO`), without administrator privileges, and without ever waking a sleeping discrete laptop GPU.
 
 ---
 
