@@ -16,6 +16,7 @@ const APP_SUBKEY: &str = "Software\\BarVitals";
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const THEME_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 
+#[derive(Clone)]
 pub struct AppConfig {
     pub show_temp: bool,
     pub show_disk: bool,
@@ -57,6 +58,10 @@ impl AppConfig {
 
     pub fn sys_drive_label_str(&self) -> [u8; 2] {
         [self.sys_drive_label[0] as u8, b':']
+    }
+
+    pub fn clone_for_menu(&self) -> Self {
+        self.clone()
     }
 }
 

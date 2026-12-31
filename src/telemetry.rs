@@ -430,11 +430,13 @@ impl Telemetry {
 
         while offset + min_sz <= self.proc_buf.len() {
             let entry = unsafe {
-                &*(self.proc_buf.as_ptr().add(offset) as *const SystemProcessInformationPrefix)
+                std::ptr::read_unaligned(
+                    self.proc_buf.as_ptr().add(offset) as *const SystemProcessInformationPrefix
+                )
             };
 
             if entry.image_name.length > 0 && !entry.image_name.buffer.is_null() {
-                let char_len = (entry.image_name.length as usize) / 2;
+                let char_len = ((entry.image_name.length as usize) / 2).min(512);
                 let slice = unsafe { std::slice::from_raw_parts(entry.image_name.buffer, char_len) };
                 let mut name = String::from_utf16_lossy(slice);
                 if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {

@@ -1,5 +1,5 @@
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, ShellExecuteW, QUNS_BUSY, QUNS_PRESENTATION_MODE,
@@ -8,9 +8,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, EnumChildWindows, FindWindowW, GetClassNameW,
     GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow,
-    IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenuEx, GWLP_HWNDPARENT,
-    GWL_STYLE, GW_HWNDPREV, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_SHOWNORMAL,
-    TPM_BOTTOMALIGN, TPM_LAYOUTRTL, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenuEx,
+    GWLP_HWNDPARENT, GWL_STYLE, GW_HWNDPREV, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LAYOUTRTL, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_NULL,
 };
 
 use crate::config::{to_wide, AppConfig};
@@ -345,6 +346,7 @@ pub fn show_context_menu(hwnd: HWND, pt: POINT, cfg: &AppConfig) -> u32 {
             flags |= TPM_LAYOUTRTL.0;
         }
         let cmd = TrackPopupMenuEx(hmenu, flags, pt.x, pt.y, hwnd, None).0 as u32;
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(hmenu);
         cmd
     }

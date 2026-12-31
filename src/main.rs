@@ -66,6 +66,7 @@ use tooltip::TooltipWindow;
 const MAIN_CLASS: &str = "BarVitalsMainWnd";
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_FOREGROUND_CHANGED: u32 = WM_APP + 1;
+const WM_OPEN_MENU: u32 = WM_APP + 2;
 const IDLE_INTERVAL_MS: i32 = 2000;
 const HOVER_INTERVAL_MS: i32 = 1000;
 const BAR_DIP_HEIGHT: f32 = 40.0;
@@ -280,7 +281,11 @@ impl AppState {
     }
 
     fn update_tooltip_if_ready(&mut self) {
-        if self.hovered_tile < 0 || self.menu_open || !self.visible {
+        if self.hovered_tile < 0
+            || (self.hovered_tile as usize) >= self.tile_count
+            || self.menu_open
+            || !self.visible
+        {
             self.tooltip.hide();
             return;
         }
@@ -401,16 +406,7 @@ impl AppState {
         }
     }
 
-    fn on_right_click(&mut self) {
-        self.tooltip.hide();
-        let mut pt = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
-        }
-        self.menu_open = true;
-        let cmd = show_context_menu(self.hwnd, pt, &self.cfg);
-        self.menu_open = false;
-
+    fn apply_menu_command(&mut self, cmd: u32) {
         match cmd {
             CMD_TASKMGR => shell_open("taskmgr.exe", None),
             CMD_RESMON => shell_open("resmon.exe", None),
@@ -453,6 +449,46 @@ impl AppState {
     }
 }
 
+/// Runs the context menu completely OUTSIDE any RefCell borrow of APP so nested modal
+/// Win32 messages dispatched by TrackPopupMenuEx can never re-entrantly panic.
+fn run_context_menu_unborrowed(hwnd: HWND) {
+    let menu_cfg = APP.with(|cell| {
+        let mut borrow = match cell.try_borrow_mut() {
+            Ok(b) => b,
+            Err(_) => return None,
+        };
+        let app = borrow.as_mut()?;
+        if app.menu_open {
+            return None;
+        }
+        app.tooltip.hide();
+        app.menu_open = true;
+        Some(app.cfg.clone_for_menu())
+    });
+
+    let cfg_snap = match menu_cfg {
+        Some(c) => c,
+        None => return,
+    };
+
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    let cmd = show_context_menu(hwnd, pt, &cfg_snap);
+
+    APP.with(|cell| {
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            if let Some(app) = borrow.as_mut() {
+                app.menu_open = false;
+                if cmd != 0 {
+                    app.apply_menu_command(cmd);
+                }
+            }
+        }
+    });
+}
+
 unsafe extern "system" fn fg_event_hook(
     _hook: HWINEVENTHOOK,
     _event: u32,
@@ -482,9 +518,39 @@ unsafe extern "system" fn main_wnd_proc(
     if msg == WM_MOUSEACTIVATE {
         return LRESULT(MA_NOACTIVATE as isize);
     }
+    if msg == WM_RBUTTONUP {
+        // Defer menu opening via posted message so WM_RBUTTONUP finishes cleanly first
+        let _ = PostMessageW(hwnd, WM_OPEN_MENU, WPARAM(0), LPARAM(0));
+        return LRESULT(0);
+    }
+    if msg == WM_OPEN_MENU {
+        run_context_menu_unborrowed(hwnd);
+        return LRESULT(0);
+    }
+
+    // Fast-path filter: never borrow APP on synchronous Win32 layout/paint/z-order messages
+    // (WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED, WM_SHOWWINDOW, WM_NCHITTEST, etc.)
+    let is_known_msg = matches!(
+        msg,
+        WM_FOREGROUND_CHANGED
+            | WM_MOUSEMOVE
+            | WM_MOUSELEAVE
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_MBUTTONUP
+            | WM_DISPLAYCHANGE
+            | WM_DPICHANGED
+            | WM_SETTINGCHANGE
+            | WM_WTSSESSION_CHANGE
+            | WM_POWERBROADCAST
+    );
 
     let handled = APP.with(|cell| {
-        let mut borrow = cell.borrow_mut();
+        // try_borrow_mut guarantees zero re-entrancy panics even during nested Win32 callbacks
+        let mut borrow = match cell.try_borrow_mut() {
+            Ok(b) => b,
+            Err(_) => return false,
+        };
         let app = match borrow.as_mut() {
             Some(a) => a,
             None => return false,
@@ -498,9 +564,13 @@ unsafe extern "system" fn main_wnd_proc(
             return true;
         }
 
+        if !is_known_msg {
+            return false;
+        }
+
         match msg {
             WM_FOREGROUND_CHANGED => {
-                if !app.paused_for_session && app.snooze_until.is_none() {
+                if !app.paused_for_session && app.snooze_until.is_none() && !app.menu_open {
                     app.place_and_render(false);
                 }
                 true
@@ -538,10 +608,6 @@ unsafe extern "system" fn main_wnd_proc(
             }
             WM_MBUTTONUP => {
                 shell_open("resmon.exe", None);
-                true
-            }
-            WM_RBUTTONUP => {
-                app.on_right_click();
                 true
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
@@ -808,8 +874,10 @@ fn main() {
             if wait_res.0 == 0 {
                 // Coalesced waitable timer fired
                 APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        app.on_timer_tick();
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(app) = borrow.as_mut() {
+                            app.on_timer_tick();
+                        }
                     }
                 });
             } else if Some(wait_res.0) == theme_idx {
@@ -817,17 +885,23 @@ fn main() {
                     w.rearm();
                 }
                 APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        app.cfg.light_theme = config::read_light_theme();
-                        app.render_now(true);
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(app) = borrow.as_mut() {
+                            app.cfg.light_theme = config::read_light_theme();
+                            app.render_now(true);
+                        }
                     }
                 });
             } else if Some(wait_res.0) == net_idx {
                 APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        app.telemetry.net_dirty = true;
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(app) = borrow.as_mut() {
+                            app.telemetry.net_dirty = true;
+                        }
                     }
                 });
+            } else if wait_res.0 == 0xFFFF_FFFF {
+                std::thread::sleep(Duration::from_millis(250));
             }
         }
 
